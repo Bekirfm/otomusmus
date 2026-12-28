@@ -459,11 +459,13 @@ def sync_live_once(
                 )
                 nearest = find_nearest_stop(lat, lng, stops) if stops else None
 
-                # Do NOT store personal driver name ("sofor") in public repo files.
+                # Include API "sofor" field as "driver" in live and history records.
+                driver = str(b.get("sofor") or "").strip()
                 bus_entry: dict[str, Any] = {
                     "id": str(b.get("ID") or "").strip(),
                     "plate": plate,
                     "corner_no": str(b.get("kose_no") or "").strip(),
+                    "driver": driver,
                     "lat": round(lat, 6),
                     "lng": round(lng, 6),
                     "last_ts": last_ts,
@@ -487,6 +489,7 @@ def sync_live_once(
                     {
                         "plate": plate,
                         "corner_no": bus_entry["corner_no"],
+                        "driver": driver,
                         "lat": bus_entry["lat"],
                         "lng": bus_entry["lng"],
                         "last_ts": last_ts,
