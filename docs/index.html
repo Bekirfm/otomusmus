@@ -1,0 +1,1025 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Isparta Otobüs Takip · 11 & 37</title>
+  <link
+    rel="manifest"
+    href="data:application/manifest+json,%7B%22name%22%3A%22Isparta%20Otob%C3%BCs%20Takip%22%2C%22short_name%22%3A%22Otob%C3%BCs%2011%2F37%22%2C%22start_url%22%3A%22.%2F%22%2C%22display%22%3A%22standalone%22%2C%22background_color%22%3A%22%230f172a%22%2C%22theme_color%22%3A%22%230f172a%22%7D"
+  />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #263449;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --emerald: #10b981;
+      --emerald-dim: rgba(16, 185, 129, 0.16);
+      --amber: #f59e0b;
+      --amber-dim: rgba(245, 158, 11, 0.16);
+      --sky: #38bdf8;
+      --danger: #ef4444;
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      min-height: 100vh;
+      padding-bottom: 32px;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 14px;
+    }
+
+    header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--emerald), #059669);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 18px;
+      color: #06281c;
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      font-size: 1.12rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 2px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+
+    .pill-live {
+      background: var(--emerald-dim);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+
+    .pill-offline {
+      background: var(--amber-dim);
+      color: #fcd34d;
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    button.btn {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, transform 0.08s;
+    }
+
+    button.btn:hover { background: #30425c; border-color: #475569; }
+    button.btn:active { transform: scale(0.98); }
+    button.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+    .route-bar {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .route-pill {
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .route-pill:hover { border-color: #475569; }
+    .route-pill.active {
+      border-color: var(--emerald);
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), var(--surface));
+    }
+
+    .route-badge {
+      min-width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 1.05rem;
+      color: #0f172a;
+      background: var(--amber);
+      flex-shrink: 0;
+    }
+
+    .route-pill.active .route-badge { background: var(--emerald); }
+
+    .route-info { min-width: 0; flex: 1; }
+    .route-name {
+      font-size: 0.9rem;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .route-sub {
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .bus-count {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      background: var(--surface-2);
+      color: var(--text);
+      flex-shrink: 0;
+    }
+
+    .bus-count.has-bus {
+      background: var(--emerald-dim);
+      color: #6ee7b7;
+    }
+
+    .grid-main {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+    }
+
+    @media (min-width: 900px) {
+      .grid-main {
+        grid-template-columns: 1.2fr 0.8fr;
+        align-items: start;
+      }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+
+    .card-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.9rem;
+      font-weight: 700;
+    }
+
+    .card-body { padding: 12px 14px; }
+
+    #map {
+      width: 100%;
+      height: 360px;
+      background: #0b1220;
+      position: relative;
+    }
+
+    @media (min-width: 900px) {
+      #map { height: 470px; }
+    }
+
+    .map-fallback {
+      height: 100%;
+      display: grid;
+      place-items: center;
+      text-align: center;
+      padding: 20px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .bus-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .bus-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 11px 12px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .bus-card:hover {
+      border-color: var(--emerald);
+      background: #2b3c54;
+    }
+
+    .bus-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .plate {
+      font-weight: 800;
+      font-size: 0.98rem;
+      letter-spacing: 0.02em;
+      color: #f8fafc;
+    }
+
+    .corner {
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: #fde68a;
+      background: var(--amber-dim);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .bus-detail {
+      margin-top: 6px;
+      font-size: 0.8rem;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .bus-detail strong { color: #e2e8f0; }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      padding: 10px 14px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-weight: 700;
+      font-size: 0.88rem;
+      padding: 8px 12px 10px;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+    }
+
+    .tab-btn.active {
+      color: var(--emerald);
+      border-bottom-color: var(--emerald);
+    }
+
+    .search-input {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text);
+      padding: 9px 12px;
+      font-size: 0.88rem;
+      margin-bottom: 10px;
+      outline: none;
+    }
+
+    .search-input:focus { border-color: var(--emerald); }
+
+    .stop-list {
+      max-height: 400px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 4px;
+    }
+
+    .stop-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--surface-2);
+      border: 1px solid transparent;
+      border-radius: 10px;
+      padding: 8px 10px;
+      cursor: pointer;
+    }
+
+    .stop-row:hover { border-color: #475569; }
+    .stop-row.has-bus {
+      border-color: rgba(16, 185, 129, 0.55);
+      background: rgba(16, 185, 129, 0.12);
+    }
+
+    .stop-idx {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--muted);
+      display: grid;
+      place-items: center;
+      font-size: 0.74rem;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .stop-row.has-bus .stop-idx {
+      background: var(--emerald);
+      color: #06281c;
+    }
+
+    .stop-main { min-width: 0; flex: 1; }
+    .stop-name { font-size: 0.85rem; font-weight: 600; }
+    .stop-sub { font-size: 0.72rem; color: var(--muted); }
+
+    .group-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .group-pill {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .group-pill.active {
+      background: var(--emerald-dim);
+      border-color: var(--emerald);
+      color: #6ee7b7;
+    }
+
+    .times-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+      gap: 7px;
+    }
+
+    .time-chip {
+      text-align: center;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 7px 4px;
+      font-size: 0.84rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .time-chip.past {
+      opacity: 0.42;
+      font-weight: 500;
+    }
+
+    .time-chip.next {
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: #06281c;
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25);
+    }
+
+    .notes-box {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--amber-dim);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      color: #fde68a;
+      font-size: 0.78rem;
+    }
+
+    .empty-state {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.86rem;
+      padding: 20px 10px;
+    }
+
+    .bus-marker {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      background: #10b981;
+      color: #06281c;
+      font-weight: 800;
+      font-size: 11px;
+      border: 2px solid #f8fafc;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+      white-space: nowrap;
+    }
+
+    .leaflet-popup-content-wrapper,
+    .leaflet-popup-tip {
+      background: #1e293b;
+      color: #f1f5f9;
+      border: 1px solid #334155;
+    }
+
+    .hidden { display: none !important; }
+    .mt-14 { margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="brand-icon">32</div>
+        <div>
+          <h1>Isparta Otobüs Takip · Hat 11 & 37</h1>
+          <div class="meta-row">
+            <span id="statusPill" class="pill pill-live"><span class="dot"></span>Çevrimiçi</span>
+            <span id="lastUpdated">Veri yükleniyor...</span>
+          </div>
+        </div>
+      </div>
+      <button id="refreshBtn" class="btn" type="button">Yenile</button>
+    </header>
+
+    <section id="routeBar" class="route-bar" aria-label="Hat seçimi"></section>
+
+    <div class="grid-main">
+      <section class="card">
+        <div class="card-header">
+          <span id="mapTitle">Harita</span>
+          <span id="mapSubtitle" style="font-size:0.75rem;color:var(--muted);font-weight:500;"></span>
+        </div>
+        <div id="map"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <span>Canlı Araçlar</span>
+          <span id="liveBadge" class="bus-count">0 araç</span>
+        </div>
+        <div class="card-body">
+          <div id="busList" class="bus-list">
+            <div class="empty-state">Yükleniyor...</div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="card mt-14">
+      <div class="tabs" role="tablist">
+        <button id="tabStops" class="tab-btn active" type="button" role="tab" aria-selected="true">Duraklar</button>
+        <button id="tabSchedule" class="tab-btn" type="button" role="tab" aria-selected="false">Sefer Saatleri</button>
+      </div>
+      <div class="card-body">
+        <div id="panelStops">
+          <input
+            id="stopSearch"
+            class="search-input"
+            type="search"
+            placeholder="Durak adı veya kodu ara..."
+            autocomplete="off"
+          />
+          <div id="stopList" class="stop-list"></div>
+        </div>
+        <div id="panelSchedule" class="hidden">
+          <div id="groupPills" class="group-pills"></div>
+          <div id="timesGrid" class="times-grid"></div>
+          <div id="scheduleNotes" class="notes-box hidden"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
+  <script>
+    (function () {
+      const state = {
+        staticData: null,
+        liveData: null,
+        selectedRoute: null,
+        activeTab: 'stops',
+        selectedGroup: null,
+        stopQuery: '',
+        map: null,
+        routeLayer: null,
+        stopsLayer: null,
+        busesLayer: null,
+        busMarkers: {},
+        lastFitRoute: null,
+      };
+
+      const ROUTE_COLORS = {
+        '11': '#10b981',
+        '37': '#f59e0b',
+      };
+
+      const el = (id) => document.getElementById(id);
+
+      function escapeHtml(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function getTrNow() {
+        const now = new Date();
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Europe/Istanbul',
+          weekday: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).formatToParts(now);
+        const map = {};
+        for (const p of parts) map[p.type] = p.value;
+        const h = parseInt(map.hour, 10) % 24;
+        const m = parseInt(map.minute, 10);
+        const dayMap = { Sat: '2', Sun: '3' };
+        return { minutes: h * 60 + m, defaultGroup: dayMap[map.weekday] || '1' };
+      }
+
+      function relativeTime(isoUtc) {
+        if (!isoUtc) return '';
+        const diffMs = Date.now() - Date.parse(isoUtc);
+        if (Number.isNaN(diffMs)) return '';
+        const mins = Math.max(0, Math.round(diffMs / 60000));
+        if (mins < 1) return 'az önce';
+        if (mins < 60) return `${mins} dk önce`;
+        const hrs = Math.round(mins / 60);
+        return `${hrs} sa önce`;
+      }
+
+      function updateStatusUI() {
+        const online = navigator.onLine;
+        const pill = el('statusPill');
+        pill.className = 'pill ' + (online ? 'pill-live' : 'pill-offline');
+        pill.innerHTML = `<span class="dot"></span>${online ? 'Çevrimiçi' : 'Çevrimdışı'}`;
+
+        const liveTs = state.liveData?.updated_at_tr;
+        const rel = relativeTime(state.liveData?.updated_at_utc);
+        if (liveTs) {
+          el('lastUpdated').textContent = `Son canlı: ${liveTs}${rel ? ' (' + rel + ')' : ''}`;
+        } else {
+          el('lastUpdated').textContent = 'Canlı veri henüz yok';
+        }
+      }
+
+      function initMap() {
+        const container = el('map');
+        if (typeof L === 'undefined') {
+          container.innerHTML =
+            '<div class="map-fallback">Harita kütüphanesi yüklenemedi (çevrimdışı). Canlı araç, durak ve sefer saatleri listeleri kullanılabilir.</div>';
+          return;
+        }
+        state.map = L.map(container, { zoomControl: true }).setView([37.7648, 30.5566], 13);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          maxZoom: 19,
+          attribution: '&copy; OpenStreetMap',
+        }).addTo(state.map);
+        state.routeLayer = L.layerGroup().addTo(state.map);
+        state.stopsLayer = L.layerGroup().addTo(state.map);
+        state.busesLayer = L.layerGroup().addTo(state.map);
+      }
+
+      function renderRouteBar() {
+        const bar = el('routeBar');
+        const order =
+          state.staticData?.route_order ||
+          state.liveData?.route_order ||
+          Object.keys(state.staticData?.routes || {});
+
+        if (!order.length) {
+          bar.innerHTML = '<div class="empty-state">Hat verisi bulunamadı.</div>';
+          return;
+        }
+
+        bar.innerHTML = order
+          .map((code) => {
+            const sr = state.staticData?.routes?.[code];
+            const lr = state.liveData?.routes?.[code];
+            const name = sr?.name || lr?.name || `Hat ${code}`;
+            const stopCount = sr?.stop_count ?? sr?.stops?.length ?? 0;
+            const busCount = lr?.bus_count ?? 0;
+            const active = code === state.selectedRoute ? 'active' : '';
+            const countCls = busCount > 0 ? 'bus-count has-bus' : 'bus-count';
+            return `
+              <button class="route-pill ${active}" type="button" data-route="${escapeHtml(code)}">
+                <div class="route-badge">${escapeHtml(code)}</div>
+                <div class="route-info">
+                  <div class="route-name">${escapeHtml(name)}</div>
+                  <div class="route-sub">${stopCount} durak</div>
+                </div>
+                <span class="${countCls}">${busCount} araç</span>
+              </button>
+            `;
+          })
+          .join('');
+
+        bar.querySelectorAll('.route-pill').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const code = btn.getAttribute('data-route');
+            if (code !== state.selectedRoute) {
+              state.selectedRoute = code;
+              state.selectedGroup = null;
+              state.lastFitRoute = null;
+              renderAll();
+            }
+          });
+        });
+      }
+
+      function renderMap() {
+        const code = state.selectedRoute;
+        const sr = state.staticData?.routes?.[code];
+        const lr = state.liveData?.routes?.[code];
+        const color = ROUTE_COLORS[code] || '#10b981';
+
+        el('mapTitle').textContent = sr ? `Hat ${code} · ${sr.name}` : `Hat ${code || '-'}`;
+        el('mapSubtitle').textContent = lr?.cache_source
+          ? `Kaynak: ${lr.cache_source}`
+          : '';
+
+        if (!state.map) return;
+
+        state.routeLayer.clearLayers();
+        state.stopsLayer.clearLayers();
+        state.busesLayer.clearLayers();
+        state.busMarkers = {};
+
+        const boundsPoints = [];
+        const poly = sr?.polyline || [];
+        if (poly.length > 1) {
+          L.polyline(poly, { color, weight: 4, opacity: 0.85 }).addTo(state.routeLayer);
+          poly.forEach((p) => boundsPoints.push(p));
+        }
+
+        const stops = sr?.stops || [];
+        stops.forEach((stop) => {
+          const marker = L.circleMarker([stop.lat, stop.lng], {
+            radius: 4,
+            color: '#0f172a',
+            weight: 1.2,
+            fillColor: '#e2e8f0',
+            fillOpacity: 0.85,
+          }).bindPopup(
+            `<strong>#${stop.sira + 1} ${escapeHtml(stop.name)}</strong><br>` +
+              `Durak Kodu: ${escapeHtml(stop.stop_code || '-')}`
+          );
+          marker.addTo(state.stopsLayer);
+          if (!boundsPoints.length) boundsPoints.push([stop.lat, stop.lng]);
+        });
+
+        const buses = lr?.buses || [];
+        buses.forEach((bus, idx) => {
+          const key = bus.id || bus.plate || String(idx);
+          const icon = L.divIcon({
+            className: '',
+            html: `<div class="bus-marker" style="background:${color};">🚌 ${escapeHtml(bus.plate || 'Araç')}</div>`,
+            iconSize: null,
+            iconAnchor: [40, 14],
+          });
+          const popupHtml =
+            `<strong>${escapeHtml(bus.plate)}</strong>` +
+            (bus.corner_no ? ` · Köşe ${escapeHtml(bus.corner_no)}` : '') +
+            `<br>En yakın: <strong>${escapeHtml(bus.nearest_stop_name || '-')}</strong>` +
+            (bus.nearest_stop_distance_m != null ? ` (${bus.nearest_stop_distance_m} m)` : '') +
+            `<br>Son sinyal: ${escapeHtml(bus.last_ts || '-')}`;
+          const m = L.marker([bus.lat, bus.lng], { icon }).bindPopup(popupHtml);
+          m.addTo(state.busesLayer);
+          state.busMarkers[key] = m;
+          boundsPoints.push([bus.lat, bus.lng]);
+        });
+
+        if (state.lastFitRoute !== code && boundsPoints.length > 0) {
+          state.map.fitBounds(boundsPoints, { padding: [26, 26], maxZoom: 15 });
+          state.lastFitRoute = code;
+        }
+      }
+
+      function renderBuses() {
+        const code = state.selectedRoute;
+        const lr = state.liveData?.routes?.[code];
+        const buses = lr?.buses || [];
+        const badge = el('liveBadge');
+        badge.textContent = `${buses.length} araç`;
+        badge.className = buses.length > 0 ? 'bus-count has-bus' : 'bus-count';
+
+        const listEl = el('busList');
+        if (lr && lr.ok === false) {
+          listEl.innerHTML = `<div class="empty-state">Canlı veri alınamadı: ${escapeHtml(lr.error || 'Hata')}</div>`;
+          return;
+        }
+        if (!buses.length) {
+          listEl.innerHTML = '<div class="empty-state">Bu hatta şu an aktif araç görünmüyor.</div>';
+          return;
+        }
+
+        listEl.innerHTML = buses
+          .map((bus, idx) => {
+            const key = bus.id || bus.plate || String(idx);
+            const stopTxt = bus.nearest_stop_name
+              ? `#${(bus.nearest_stop_sira ?? 0) + 1} ${escapeHtml(bus.nearest_stop_name)}` +
+                (bus.nearest_stop_distance_m != null ? ` · ${bus.nearest_stop_distance_m} m` : '')
+              : 'Bilinmiyor';
+            return `
+              <div class="bus-card" data-bus-key="${escapeHtml(key)}">
+                <div class="bus-top">
+                  <span class="plate">${escapeHtml(bus.plate || 'Plaka yok')}</span>
+                  ${bus.corner_no ? `<span class="corner">Köşe ${escapeHtml(bus.corner_no)}</span>` : ''}
+                </div>
+                <div class="bus-detail">
+                  <span>Durak: <strong>${stopTxt}</strong></span>
+                  <span>Son sinyal: <strong>${escapeHtml(bus.last_ts || '-')}</strong></span>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        listEl.querySelectorAll('.bus-card').forEach((card) => {
+          card.addEventListener('click', () => {
+            const key = card.getAttribute('data-bus-key');
+            const m = state.busMarkers[key];
+            if (state.map && m) {
+              state.map.setView(m.getLatLng(), 16, { animate: true });
+              m.openPopup();
+            }
+          });
+        });
+      }
+
+      function renderStops() {
+        const code = state.selectedRoute;
+        const sr = state.staticData?.routes?.[code];
+        const lr = state.liveData?.routes?.[code];
+        const stops = sr?.stops || [];
+        const activeSiraSet = new Set(
+          (lr?.buses || [])
+            .map((b) => b.nearest_stop_sira)
+            .filter((v) => v !== null && v !== undefined)
+        );
+        const q = state.stopQuery.trim().toLocaleLowerCase('tr-TR');
+        const filtered = q
+          ? stops.filter(
+              (s) =>
+                (s.name || '').toLocaleLowerCase('tr-TR').includes(q) ||
+                (s.stop_code || '').toLowerCase().includes(q)
+            )
+          : stops;
+
+        const listEl = el('stopList');
+        if (!filtered.length) {
+          listEl.innerHTML = '<div class="empty-state">Eşleşen durak bulunamadı.</div>';
+          return;
+        }
+
+        listEl.innerHTML = filtered
+          .map((stop) => {
+            const hasBus = activeSiraSet.has(stop.sira);
+            return `
+              <div class="stop-row ${hasBus ? 'has-bus' : ''}" data-lat="${stop.lat}" data-lng="${stop.lng}">
+                <div class="stop-idx">${stop.sira + 1}</div>
+                <div class="stop-main">
+                  <div class="stop-name">${escapeHtml(stop.name)}</div>
+                  <div class="stop-sub">Kod: ${escapeHtml(stop.stop_code || '-')}</div>
+                </div>
+                ${hasBus ? '<span class="pill pill-live">Araç yakın</span>' : ''}
+              </div>
+            `;
+          })
+          .join('');
+
+        listEl.querySelectorAll('.stop-row').forEach((row) => {
+          row.addEventListener('click', () => {
+            if (!state.map) return;
+            const lat = parseFloat(row.getAttribute('data-lat'));
+            const lng = parseFloat(row.getAttribute('data-lng'));
+            state.map.setView([lat, lng], 16, { animate: true });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          });
+        });
+      }
+
+      function renderSchedule() {
+        const code = state.selectedRoute;
+        const sr = state.staticData?.routes?.[code];
+        const schedules = sr?.schedules || {};
+        const labels = sr?.schedule_labels || {};
+        const gids = Object.keys(schedules).sort();
+
+        const pillsEl = el('groupPills');
+        const gridEl = el('timesGrid');
+        const notesEl = el('scheduleNotes');
+
+        if (!gids.length) {
+          pillsEl.innerHTML = '';
+          gridEl.innerHTML = '<div class="empty-state">Sefer saati bulunamadı.</div>';
+          notesEl.classList.add('hidden');
+          return;
+        }
+
+        const trNow = getTrNow();
+        if (!state.selectedGroup || !schedules[state.selectedGroup]) {
+          state.selectedGroup = schedules[trNow.defaultGroup] ? trNow.defaultGroup : gids[0];
+        }
+
+        pillsEl.innerHTML = gids
+          .map(
+            (gid) =>
+              `<button class="group-pill ${gid === state.selectedGroup ? 'active' : ''}" type="button" data-gid="${escapeHtml(gid)}">${escapeHtml(labels[gid] || 'Grup ' + gid)} (${schedules[gid].length})</button>`
+          )
+          .join('');
+
+        pillsEl.querySelectorAll('.group-pill').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.selectedGroup = btn.getAttribute('data-gid');
+            renderSchedule();
+          });
+        });
+
+        const entries = schedules[state.selectedGroup] || [];
+        let markedNext = false;
+        const isTodayGroup = state.selectedGroup === trNow.defaultGroup;
+
+        gridEl.innerHTML = entries
+          .map((item) => {
+            const m = /^(\d{1,2}):(\d{2})$/.exec(item.time);
+            let cls = 'time-chip';
+            if (isTodayGroup && m) {
+              const mins = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+              if (mins < trNow.minutes) {
+                cls += ' past';
+              } else if (!markedNext) {
+                cls += ' next';
+                markedNext = true;
+              }
+            }
+            const title = item.note ? ` title="${escapeHtml(item.note)}"` : '';
+            return `<div class="${cls}"${title}>${escapeHtml(item.time)}</div>`;
+          })
+          .join('');
+
+        const note = (sr?.schedule_notes || '').trim();
+        if (note) {
+          notesEl.textContent = note;
+          notesEl.classList.remove('hidden');
+        } else {
+          notesEl.classList.add('hidden');
+        }
+      }
+
+      function renderAll() {
+        updateStatusUI();
+        renderRouteBar();
+        renderMap();
+        renderBuses();
+        renderStops();
+        renderSchedule();
+      }
+
+      async function loadData(includeStatic) {
+        const btn = el('refreshBtn');
+        btn.disabled = true;
+        btn.textContent = 'Yükleniyor...';
+        try {
+          if (includeStatic || !state.staticData) {
+            const sRes = await fetch('./data/static_cache.json');
+            if (sRes.ok) state.staticData = await sRes.json();
+          }
+          const lRes = await fetch(`./data/live.json?t=${Date.now()}`, { cache: 'no-store' });
+          if (lRes.ok) state.liveData = await lRes.json();
+
+          if (!state.selectedRoute) {
+            const order =
+              state.staticData?.route_order ||
+              state.liveData?.route_order ||
+              Object.keys(state.staticData?.routes || {});
+            state.selectedRoute = order[0] || null;
+          }
+          renderAll();
+        } catch (err) {
+          el('lastUpdated').textContent = 'Veri okunamadı (çevrimdışı önbellek boş)';
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Yenile';
+        }
+      }
+
+      function bindUI() {
+        el('refreshBtn').addEventListener('click', () => loadData(false));
+        el('stopSearch').addEventListener('input', (e) => {
+          state.stopQuery = e.target.value;
+          renderStops();
+        });
+        el('tabStops').addEventListener('click', () => {
+          state.activeTab = 'stops';
+          el('tabStops').classList.add('active');
+          el('tabSchedule').classList.remove('active');
+          el('panelStops').classList.remove('hidden');
+          el('panelSchedule').classList.add('hidden');
+        });
+        el('tabSchedule').addEventListener('click', () => {
+          state.activeTab = 'schedule';
+          el('tabSchedule').classList.add('active');
+          el('tabStops').classList.remove('active');
+          el('panelSchedule').classList.remove('hidden');
+          el('panelStops').classList.add('hidden');
+        });
+        window.addEventListener('online', updateStatusUI);
+        window.addEventListener('offline', updateStatusUI);
+      }
+
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      }
+
+      initMap();
+      bindUI();
+      loadData(true);
+    })();
+  </script>
+</body>
+</html>
