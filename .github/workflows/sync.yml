@@ -74,7 +74,7 @@ jobs:
 
           echo "Selected sync mode: ${MODE} (samples=${SAMPLES}, interval=60s)"
           echo "SYNC_MODE=${MODE}" >> "$GITHUB_ENV"
-          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "ALL" --samples "${SAMPLES}" --interval 60 ${HISTORY_ARGS}
+          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "ALL" --samples "${SAMPLES}" --interval 60 --source-tag gha --allow-bus-unreachable ${HISTORY_ARGS}
 
       - name: Commit and push private history
         if: ${{ env.USE_PRIVATE_DATA == 'true' }}

@@ -59,10 +59,10 @@ GROUP_LABELS = {
 }
 HISTORY_SCHEMA = {
     "version": 4,
-    "path_pattern": "{history_dir}/{YYYY-MM-DD}/{HH-MM-SS}.jsonl.gz",
+    "path_pattern": "{history_dir}/{YYYY-MM-DD}/{HH-MM-SS}[_{tag}].jsonl.gz",
     "snapshots_pattern": "{history_dir}/snapshots/{YYYY-MM-DD}_{static|all_stops|announcements}.{json.gz|json}",
-    "traffic_here_pattern": "{history_dir}/traffic/here/{YYYY-MM-DD}/{HH-MM}.json.gz",
-    "traffic_tomtom_pattern": "{history_dir}/traffic/tomtom/{YYYY-MM-DD}/{HH-MM}.json.gz",
+    "traffic_here_pattern": "{history_dir}/traffic/here/{YYYY-MM-DD}/{HH-MM}[_{tag}].json.gz",
+    "traffic_tomtom_pattern": "{history_dir}/traffic/tomtom/{YYYY-MM-DD}/{HH-MM}[_{tag}].json.gz",
     "timezone": "Europe/Istanbul (UTC+3)",
     "line_keys": {
         "ts_utc": "ISO-8601 UTC timestamp of snapshot",
@@ -103,6 +103,22 @@ def build_url(customer_id: int, params: dict[str, Any]) -> str:
 
 def redact_url(url: str) -> str:
     return re.sub(r"([?&](?:apiKey|key)=)[^&]+", r"\1***", url)
+
+
+def sanitize_source_tag(tag: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "", str(tag or "").strip())[:16]
+
+
+def probe_kentekspress(customer_id: int, timeout: float = 5.0) -> bool:
+    url = build_url(
+        customer_id,
+        {"islem": "guzergahlar", "schema": 2, "customer_id": customer_id},
+    )
+    try:
+        data = fetch_json(url, timeout=timeout, retries=0)  # type: ignore[arg-type]
+        return not bool(data.get("error"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def fetch_json(
@@ -692,16 +708,19 @@ def sync_here_traffic(
     api_key: str,
     min_interval_sec: int = 1200,
     monthly_cap: int = 4500,
+    source_tag: str = "",
 ) -> bool:
     if not api_key:
         return False
     try:
+        tag = sanitize_source_tag(source_tag)
+        tag_suffix = f"_{tag}" if tag else ""
         updated_utc, updated_tr, tr_date, _, now_tr = now_timestamps()
         tr_month = now_tr.strftime("%Y-%m")
         hh_mm = now_tr.strftime("%H-%M")
         now_epoch = time.time()
 
-        state_path = history_dir / "traffic" / "_state.json"
+        state_path = history_dir / "traffic" / f"_state{tag_suffix}.json"
         state = _load_traffic_state(state_path)
 
         last_epoch = safe_float(state.get("here_last_epoch")) or 0.0
@@ -782,7 +801,7 @@ def sync_here_traffic(
             "flow": flow_items,
             "incidents": inc_items,
         }
-        out_path = history_dir / "traffic" / "here" / tr_date / f"{hh_mm}.json.gz"
+        out_path = history_dir / "traffic" / "here" / tr_date / f"{hh_mm}{tag_suffix}.json.gz"
         write_json_gz_atomic(out_path, payload)
 
         state["here_last_epoch"] = round(now_epoch, 1)
@@ -827,15 +846,18 @@ def sync_tomtom_traffic(
     api_key: str,
     min_interval_sec: int = 600,
     daily_cap: int = 2300,
+    source_tag: str = "",
 ) -> bool:
     if not api_key:
         return False
     try:
+        tag = sanitize_source_tag(source_tag)
+        tag_suffix = f"_{tag}" if tag else ""
         updated_utc, updated_tr, tr_date, _, now_tr = now_timestamps()
         hh_mm = now_tr.strftime("%H-%M")
         now_epoch = time.time()
 
-        state_path = history_dir / "traffic" / "_state.json"
+        state_path = history_dir / "traffic" / f"_state{tag_suffix}.json"
         state = _load_traffic_state(state_path)
 
         last_epoch = safe_float(state.get("tomtom_last_epoch")) or 0.0
@@ -913,7 +935,7 @@ def sync_tomtom_traffic(
             "flow": points_out,
             "incidents": incidents,
         }
-        out_path = history_dir / "traffic" / "tomtom" / tr_date / f"{hh_mm}.json.gz"
+        out_path = history_dir / "traffic" / "tomtom" / tr_date / f"{hh_mm}{tag_suffix}.json.gz"
         write_json_gz_atomic(out_path, payload)
 
         state["tomtom_last_epoch"] = round(now_epoch, 1)
@@ -1366,9 +1388,13 @@ def sync_live(
     ignore_schedule: bool = False,
     here_interval: int = 1200,
     tomtom_interval: int = 600,
+    source_tag: str = "",
 ) -> int:
     if static_data is None:
         static_data = load_static_cache(out_dir)
+
+    tag = sanitize_source_tag(source_tag)
+    tag_suffix = f"_{tag}" if tag else ""
 
     samples = max(1, samples)
     interval = max(1, interval)
@@ -1383,14 +1409,18 @@ def sync_live(
     if customer_id == 4 and write_history:
         here_key = os.environ.get("HERE_API_KEY", "").strip()
         if here_key:
-            sync_here_traffic(history_dir, here_key, min_interval_sec=here_interval)
+            sync_here_traffic(
+                history_dir, here_key, min_interval_sec=here_interval, source_tag=tag
+            )
         tomtom_key = os.environ.get("TOMTOM_API_KEY", "").strip()
         if tomtom_key:
-            sync_tomtom_traffic(history_dir, tomtom_key, min_interval_sec=tomtom_interval)
+            sync_tomtom_traffic(
+                history_dir, tomtom_key, min_interval_sec=tomtom_interval, source_tag=tag
+            )
 
     _, _, tr_date, _, start_tr = now_timestamps()
     run_stamp = start_tr.strftime("%H-%M-%S")
-    run_hist_file = history_dir / tr_date / f"{run_stamp}.jsonl.gz"
+    run_hist_file = history_dir / tr_date / f"{run_stamp}{tag_suffix}.jsonl.gz"
     run_history_records: list[dict[str, Any]] = []
 
     fallback_index: dict[str, dict[str, Any]] | None = None
@@ -1484,6 +1514,17 @@ def parse_args() -> argparse.Namespace:
         help="Minimum seconds between TomTom Traffic API calls (default: 600).",
     )
     parser.add_argument(
+        "--source-tag",
+        type=str,
+        default="",
+        help="Optional suffix tag (e.g. pc, gha) for conflict-free parallel filenames.",
+    )
+    parser.add_argument(
+        "--allow-bus-unreachable",
+        action="store_true",
+        help="Fast-probe Kentekspress (5s); if unreachable, skip bus polling cleanly (exit 0).",
+    )
+    parser.add_argument(
         "--ignore-schedule",
         action="store_true",
         help="Poll all routes even when outside their timetable window.",
@@ -1502,7 +1543,35 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     history_dir = Path(args.history_dir) if args.history_dir.strip() else (out_dir / "history")
     write_history = not args.no_history
+    source_tag = sanitize_source_tag(args.source_tag)
     static_data: dict[str, Any] | None = None
+
+    if args.allow_bus_unreachable:
+        if not probe_kentekspress(args.customer_id, timeout=5.0):
+            print(
+                "[probe] Kentekspress unreachable from this host (5s timeout); "
+                "skipping bus sync cleanly."
+            )
+            if args.mode in ("live", "both") and args.customer_id == 4 and write_history:
+                here_key = os.environ.get("HERE_API_KEY", "").strip()
+                tomtom_key = os.environ.get("TOMTOM_API_KEY", "").strip()
+                if here_key or tomtom_key:
+                    ensure_history_schema(history_dir)
+                if here_key:
+                    sync_here_traffic(
+                        history_dir,
+                        here_key,
+                        min_interval_sec=args.here_interval,
+                        source_tag=source_tag,
+                    )
+                if tomtom_key:
+                    sync_tomtom_traffic(
+                        history_dir,
+                        tomtom_key,
+                        min_interval_sec=args.tomtom_interval,
+                        source_tag=source_tag,
+                    )
+            return 0
 
     if args.mode in ("static", "both"):
         static_data = sync_static(
@@ -1526,6 +1595,7 @@ def main() -> int:
             ignore_schedule=args.ignore_schedule,
             here_interval=args.here_interval,
             tomtom_interval=args.tomtom_interval,
+            source_tag=source_tag,
         )
 
     return 0
