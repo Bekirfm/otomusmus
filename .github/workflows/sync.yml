@@ -95,9 +95,10 @@ jobs:
           TS="$(TZ=Europe/Istanbul date +'%Y-%m-%d %H:%M TR')"
           git commit -m "chore(history): sync ${SYNC_MODE} (${TS})"
           for i in 1 2 3; do
-            if git pull --rebase --autostash && git push; then
+            if git pull --rebase -X theirs --autostash && git push; then
               exit 0
             fi
+            git rebase --abort 2>/dev/null || true
             echo "Push attempt ${i} failed, retrying..."
             sleep 3
           done
@@ -120,9 +121,10 @@ jobs:
           TS="$(TZ=Europe/Istanbul date +'%Y-%m-%d %H:%M TR')"
           git commit -m "chore(data): sync ${SYNC_MODE} (${TS})"
           for i in 1 2 3; do
-            if git pull --rebase --autostash && git push; then
+            if git pull --rebase -X theirs --autostash && git push; then
               exit 0
             fi
+            git rebase --abort 2>/dev/null || true
             echo "Push attempt ${i} failed, retrying..."
             sleep 3
           done

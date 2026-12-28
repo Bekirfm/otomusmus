@@ -132,6 +132,22 @@ def run_cmd(args: list[str], cwd: Path, timeout: int = 60) -> tuple[int, str, st
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
+def _abort_stuck_rebase(repo_dir: Path, logger: LogWriter) -> None:
+    git_dir = repo_dir / ".git"
+    if (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists():
+        run_cmd(["git", "rebase", "--abort"], repo_dir)
+        logger.log(f"[git:{repo_dir.name}] aborted leftover rebase")
+    rc_head, _, _ = run_cmd(["git", "symbolic-ref", "-q", "HEAD"], repo_dir)
+    if rc_head != 0:
+        rc_co, out_co, err_co = run_cmd(["git", "checkout", "main"], repo_dir)
+        if rc_co == 0:
+            logger.log(f"[git:{repo_dir.name}] checked out main from detached HEAD")
+        else:
+            logger.log(
+                f"[git:{repo_dir.name}] WARN checkout main failed: {err_co or out_co}"
+            )
+
+
 def commit_and_push(
     repo_dir: Path, rel_path: str, commit_prefix: str, logger: LogWriter
 ) -> bool:
@@ -140,6 +156,8 @@ def commit_and_push(
         return False
 
     try:
+        _abort_stuck_rebase(repo_dir, logger)
+
         rc, out, err = run_cmd(["git", "status", "--porcelain", rel_path], repo_dir)
         if rc != 0:
             logger.log(f"[git:{repo_dir.name}] WARN status failed: {err or out}")
@@ -165,7 +183,7 @@ def commit_and_push(
 
         for attempt in range(1, 4):
             rc_pull, out_pull, err_pull = run_cmd(
-                ["git", "pull", "--rebase", "--autostash", "origin", "main"],
+                ["git", "pull", "--rebase", "-X", "theirs", "--autostash", "origin", "main"],
                 repo_dir,
                 timeout=60,
             )
@@ -173,6 +191,7 @@ def commit_and_push(
                 logger.log(
                     f"[git:{repo_dir.name}] WARN pull attempt {attempt}: {err_pull or out_pull}"
                 )
+                _abort_stuck_rebase(repo_dir, logger)
                 time.sleep(3)
                 continue
 
