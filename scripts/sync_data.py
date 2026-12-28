@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -27,14 +29,40 @@ OPEN_METEO_URL = (
     "&current=temperature_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m"
     "&timezone=Europe%2FIstanbul"
 )
+ISPARTA_BBOX = (30.475, 37.740, 30.600, 37.860)  # (west, south, east, north)
+HERE_FLOW_URL = "https://data.traffic.hereapi.com/v7/flow"
+HERE_INCIDENTS_URL = "https://data.traffic.hereapi.com/v7/incidents"
+TOMTOM_INCIDENTS_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
+TOMTOM_FLOW_URL = "https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/12/json"
+TOMTOM_CORRIDOR_POINTS: list[tuple[str, str, float, float]] = [
+    ("belediye_ishani", "Belediye İşhanı / Kaymakkapı", 37.76319, 30.55414),
+    ("merkez_telekom", "Merkez Telekom / 6 Mart Atatürk Cd.", 37.76510, 30.55666),
+    ("hastane_caddesi", "Hastane Caddesi", 37.76088, 30.55155),
+    ("istasyon_cd", "İstasyon Caddesi", 37.76787, 30.55934),
+    ("subay_lojmanlari", "Subay Lojmanları / Mimar Sinan Cd.", 37.76813, 30.55311),
+    ("eski_gulkent", "Eski Gülkent / Eğirdir Yolu Giriş", 37.77352, 30.55578),
+    ("sehir_hastanesi", "Şehir Hastanesi / Eğirdir Yolu", 37.77531, 30.56068),
+    ("eski_sanayi", "Eski Sanayi / Süleyman Demirel Blv.", 37.77427, 30.54960),
+    ("iyas_carsi", "Iyaş / Süleyman Demirel Blv.", 37.78281, 30.54646),
+    ("kolcelik_kavsagi", "Kolçelik Kavşağı", 37.79198, 30.54371),
+    ("yeni_otogar", "Yeni Otogar / SDÜ Bulvarı", 37.80880, 30.53576),
+    ("cunur_kavsagi", "Çünür Kavşağı", 37.81926, 30.53181),
+    ("sdu_kampus", "SDÜ Doğu Kampüs / Tıp Fak.", 37.82907, 30.53652),
+    ("fatih_mh", "Fatih / Adnan Menderes Blv.", 37.78583, 30.53488),
+    ("hizirbey_mh", "Hızırbey / Batı Çevre Yolu", 37.75569, 30.52868),
+    ("davraz_sav_yolu", "Davraz / Sav - Antalya Yolu", 37.75548, 30.57952),
+]
 GROUP_LABELS = {
     "1": "Hafta İçi",
     "2": "Cumartesi",
     "3": "Pazar",
 }
 HISTORY_SCHEMA = {
-    "version": 3,
-    "path_pattern": "{history_dir}/{YYYY-MM-DD}/{HH}.jsonl",
+    "version": 4,
+    "path_pattern": "{history_dir}/{YYYY-MM-DD}/{HH-MM-SS}.jsonl.gz",
+    "snapshots_pattern": "{history_dir}/snapshots/{YYYY-MM-DD}_{static|all_stops|announcements}.{json.gz|json}",
+    "traffic_here_pattern": "{history_dir}/traffic/here/{YYYY-MM-DD}/{HH-MM}.json.gz",
+    "traffic_tomtom_pattern": "{history_dir}/traffic/tomtom/{YYYY-MM-DD}/{HH-MM}.json.gz",
     "timezone": "Europe/Istanbul (UTC+3)",
     "line_keys": {
         "ts_utc": "ISO-8601 UTC timestamp of snapshot",
@@ -73,6 +101,10 @@ def build_url(customer_id: int, params: dict[str, Any]) -> str:
     return f"{api_base_url(customer_id)}?{query}"
 
 
+def redact_url(url: str) -> str:
+    return re.sub(r"([?&](?:apiKey|key)=)[^&]+", r"\1***", url)
+
+
 def fetch_json(
     url: str,
     timeout: int = 20,
@@ -102,7 +134,7 @@ def fetch_json(
             last_error = exc
             if attempt < retries:
                 time.sleep(1.5)
-    raise RuntimeError(f"Failed to fetch {url}: {last_error}") from last_error
+    raise RuntimeError(f"Failed to fetch {redact_url(url)}: {redact_url(str(last_error))}") from None
 
 
 def write_json_atomic(path: Path, payload: dict[str, Any], indent: int | None = None) -> None:
@@ -114,6 +146,57 @@ def write_json_atomic(path: Path, payload: dict[str, Any], indent: int | None = 
         text = json.dumps(payload, ensure_ascii=False, indent=indent)
     tmp_path.write_text(text, encoding="utf-8")
     os.replace(tmp_path, path)
+
+
+def write_json_gz_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with gzip.open(tmp_path, "wb", compresslevel=9) as gz:
+        gz.write(raw)
+    os.replace(tmp_path, path)
+
+
+def write_jsonl_gz_atomic(path: Path, records: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=9, newline="\n") as gz:
+        for rec in records:
+            gz.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    os.replace(tmp_path, path)
+
+
+def snapshot_if_changed(
+    snapshots_dir: Path,
+    name: str,
+    tr_date: str,
+    payload: dict[str, Any],
+    hash_target: Any,
+    gzip_output: bool = True,
+) -> bool:
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+    canonical = json.dumps(
+        hash_target, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    sha_path = snapshots_dir / f"{name}_latest.sha256"
+    if sha_path.exists():
+        try:
+            if sha_path.read_text(encoding="utf-8").strip() == digest:
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+    ext = ".json.gz" if gzip_output else ".json"
+    out_path = snapshots_dir / f"{tr_date}_{name}{ext}"
+    if gzip_output:
+        write_json_gz_atomic(out_path, payload)
+    else:
+        write_json_atomic(out_path, payload)
+    tmp_sha = sha_path.with_suffix(sha_path.suffix + ".tmp")
+    tmp_sha.write_text(digest + "\n", encoding="utf-8")
+    os.replace(tmp_sha, sha_path)
+    print(f"[snapshot] saved {out_path} ({out_path.stat().st_size} bytes)")
+    return True
 
 
 def ensure_history_schema(history_dir: Path) -> None:
@@ -477,7 +560,7 @@ def fetch_static_route(
     }
 
 
-def sync_all_stops(customer_id: int, out_dir: Path) -> int:
+def sync_all_stops(customer_id: int, out_dir: Path) -> dict[str, Any]:
     url = build_url(
         customer_id,
         {"islem": "tum_duraklar", "schema": 4, "customer_id": customer_id},
@@ -529,10 +612,10 @@ def sync_all_stops(customer_id: int, out_dir: Path) -> int:
     out_file = out_dir / "all_stops.json"
     write_json_atomic(out_file, payload)
     print(f"[all_stops] wrote {out_file} ({len(stops_out)} stops, {out_file.stat().st_size} bytes)")
-    return len(stops_out)
+    return payload
 
 
-def sync_announcements(customer_id: int, out_dir: Path) -> int:
+def sync_announcements(customer_id: int, out_dir: Path) -> dict[str, Any]:
     url = "https://oimv2.kentekspress.com.tr/m_api_v2/yolcu/Duyurular"
     body = urllib.parse.urlencode({"hash": "0", "isletmeID": str(customer_id)}).encode("utf-8")
     data = fetch_json(
@@ -572,11 +655,289 @@ def sync_announcements(customer_id: int, out_dir: Path) -> int:
     print(
         f"[announcements] wrote {out_file} ({len(items_out)} items, {out_file.stat().st_size} bytes)"
     )
-    return len(items_out)
+    return payload
+
+
+def _load_traffic_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_traffic_state(state_path: Path, state: dict[str, Any]) -> None:
+    write_json_atomic(state_path, state, indent=2)
+
+
+def _compact_here_points(location: dict[str, Any]) -> list[list[list[float]]]:
+    shape = location.get("shape") or {}
+    links_out: list[list[list[float]]] = []
+    for link in shape.get("links") or []:
+        pts: list[list[float]] = []
+        for p in link.get("points") or []:
+            lat = safe_float(p.get("lat"))
+            lng = safe_float(p.get("lng"))
+            if lat is not None and lng is not None:
+                pts.append([round(lat, 5), round(lng, 5)])
+        if pts:
+            links_out.append(pts)
+    return links_out
+
+
+def sync_here_traffic(
+    history_dir: Path,
+    api_key: str,
+    min_interval_sec: int = 1200,
+    monthly_cap: int = 4500,
+) -> bool:
+    if not api_key:
+        return False
+    try:
+        updated_utc, updated_tr, tr_date, _, now_tr = now_timestamps()
+        tr_month = now_tr.strftime("%Y-%m")
+        hh_mm = now_tr.strftime("%H-%M")
+        now_epoch = time.time()
+
+        state_path = history_dir / "traffic" / "_state.json"
+        state = _load_traffic_state(state_path)
+
+        last_epoch = safe_float(state.get("here_last_epoch")) or 0.0
+        if last_epoch > 0 and (now_epoch - last_epoch) < max(60, min_interval_sec - 90):
+            return False
+
+        month_calls = safe_int(state.get("here_month_calls"), 0)
+        if state.get("here_month") != tr_month:
+            month_calls = 0
+
+        if month_calls + 2 > monthly_cap:
+            print(
+                f"[traffic:here] WARN: monthly cap reached ({month_calls}/{monthly_cap})",
+                file=sys.stderr,
+            )
+            return False
+
+        w, s, e, n = ISPARTA_BBOX
+        bbox_param = f"bbox:{w},{s},{e},{n}"
+        base_params = {
+            "in": bbox_param,
+            "locationReferencing": "shape",
+            "apiKey": api_key,
+        }
+        flow_raw = fetch_json(
+            f"{HERE_FLOW_URL}?{urllib.parse.urlencode(base_params)}", timeout=20, retries=1
+        )
+        inc_raw = fetch_json(
+            f"{HERE_INCIDENTS_URL}?{urllib.parse.urlencode(base_params)}", timeout=20, retries=1
+        )
+
+        flow_items: list[dict[str, Any]] = []
+        for item in flow_raw.get("results") or []:
+            loc = item.get("location") or {}
+            cf = item.get("currentFlow") or {}
+            flow_items.append(
+                {
+                    "desc": loc.get("description"),
+                    "len": loc.get("length"),
+                    "sp": cf.get("speed"),
+                    "su": cf.get("speedUncapped"),
+                    "ff": cf.get("freeFlow"),
+                    "jf": cf.get("jamFactor"),
+                    "cf": cf.get("confidence"),
+                    "tr": cf.get("traversability"),
+                    "pts": _compact_here_points(loc),
+                }
+            )
+
+        inc_items: list[dict[str, Any]] = []
+        for item in inc_raw.get("results") or []:
+            loc = item.get("location") or {}
+            det = item.get("incidentDetails") or {}
+            desc_obj = det.get("description")
+            desc_val = desc_obj.get("value") if isinstance(desc_obj, dict) else desc_obj
+            inc_items.append(
+                {
+                    "id": det.get("id"),
+                    "type": det.get("type"),
+                    "crit": det.get("criticality"),
+                    "closed": det.get("roadClosed"),
+                    "start": det.get("startTime"),
+                    "end": det.get("endTime"),
+                    "desc": desc_val,
+                    "loc_desc": loc.get("description"),
+                    "len": loc.get("length"),
+                    "pts": _compact_here_points(loc),
+                }
+            )
+
+        payload = {
+            "source": "here_v7",
+            "ts_utc": updated_utc,
+            "ts_tr": updated_tr,
+            "bbox": list(ISPARTA_BBOX),
+            "flow_count": len(flow_items),
+            "incident_count": len(inc_items),
+            "flow": flow_items,
+            "incidents": inc_items,
+        }
+        out_path = history_dir / "traffic" / "here" / tr_date / f"{hh_mm}.json.gz"
+        write_json_gz_atomic(out_path, payload)
+
+        state["here_last_epoch"] = round(now_epoch, 1)
+        state["here_month"] = tr_month
+        state["here_month_calls"] = month_calls + 2
+        _save_traffic_state(state_path, state)
+
+        print(
+            f"[traffic:here] wrote {out_path} "
+            f"(flow={len(flow_items)}, incidents={len(inc_items)}, "
+            f"month_calls={state['here_month_calls']}/{monthly_cap})"
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[traffic:here] WARN: {redact_url(str(exc))}", file=sys.stderr)
+        return False
+
+
+def _fetch_tomtom_flow_point(
+    api_key: str, point_id: str, name: str, lat: float, lng: float
+) -> dict[str, Any]:
+    params = urllib.parse.urlencode(
+        {"key": api_key, "point": f"{lat},{lng}", "unit": "KMPH"}
+    )
+    data = fetch_json(f"{TOMTOM_FLOW_URL}?{params}", timeout=15, retries=1)
+    seg = data.get("flowSegmentData") or {}
+    return {
+        "id": point_id,
+        "name": name,
+        "frc": seg.get("frc"),
+        "cs": seg.get("currentSpeed"),
+        "ffs": seg.get("freeFlowSpeed"),
+        "ctt": seg.get("currentTravelTime"),
+        "fftt": seg.get("freeFlowTravelTime"),
+        "cf": seg.get("confidence"),
+        "closed": seg.get("roadClosure"),
+    }
+
+
+def sync_tomtom_traffic(
+    history_dir: Path,
+    api_key: str,
+    min_interval_sec: int = 600,
+    daily_cap: int = 2300,
+) -> bool:
+    if not api_key:
+        return False
+    try:
+        updated_utc, updated_tr, tr_date, _, now_tr = now_timestamps()
+        hh_mm = now_tr.strftime("%H-%M")
+        now_epoch = time.time()
+
+        state_path = history_dir / "traffic" / "_state.json"
+        state = _load_traffic_state(state_path)
+
+        last_epoch = safe_float(state.get("tomtom_last_epoch")) or 0.0
+        if last_epoch > 0 and (now_epoch - last_epoch) < max(60, min_interval_sec - 90):
+            return False
+
+        day_calls = safe_int(state.get("tomtom_day_calls"), 0)
+        if state.get("tomtom_day") != tr_date:
+            day_calls = 0
+
+        needed = 1 + len(TOMTOM_CORRIDOR_POINTS)
+        if day_calls + needed > daily_cap:
+            print(
+                f"[traffic:tomtom] WARN: daily cap reached ({day_calls}/{daily_cap})",
+                file=sys.stderr,
+            )
+            return False
+
+        w, s, e, n = ISPARTA_BBOX
+        inc_params = urllib.parse.urlencode(
+            {
+                "key": api_key,
+                "bbox": f"{w},{s},{e},{n}",
+                "language": "tr-TR",
+                "timeValidityFilter": "present",
+                "fields": (
+                    "{incidents{type,geometry{type,coordinates},"
+                    "properties{id,iconCategory,magnitudeOfDelay,"
+                    "events{description,code,iconCategory},"
+                    "startTime,endTime,from,to,length,delay,roadNumbers}}}"
+                ),
+            }
+        )
+        calls_made = 0
+        incidents: list[dict[str, Any]] = []
+        try:
+            inc_raw = fetch_json(
+                f"{TOMTOM_INCIDENTS_URL}?{inc_params}", timeout=20, retries=1
+            )
+            calls_made += 1
+            incidents = inc_raw.get("incidents") or []
+        except Exception as exc:  # noqa: BLE001
+            calls_made += 1
+            print(
+                f"[traffic:tomtom] WARN incidents: {redact_url(str(exc))}", file=sys.stderr
+            )
+
+        points_out: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = {
+                executor.submit(_fetch_tomtom_flow_point, api_key, pid, pname, lat, lng): pid
+                for pid, pname, lat, lng in TOMTOM_CORRIDOR_POINTS
+            }
+            for fut in as_completed(futures):
+                pid = futures[fut]
+                calls_made += 1
+                try:
+                    points_out.append(fut.result())
+                except Exception as exc:  # noqa: BLE001
+                    print(
+                        f"[traffic:tomtom] WARN point={pid}: {redact_url(str(exc))}",
+                        file=sys.stderr,
+                    )
+
+        order_map = {pid: idx for idx, (pid, _, _, _) in enumerate(TOMTOM_CORRIDOR_POINTS)}
+        points_out.sort(key=lambda item: order_map.get(item["id"], 999))
+
+        payload = {
+            "source": "tomtom_v4_v5",
+            "ts_utc": updated_utc,
+            "ts_tr": updated_tr,
+            "bbox": list(ISPARTA_BBOX),
+            "flow_count": len(points_out),
+            "incident_count": len(incidents),
+            "flow": points_out,
+            "incidents": incidents,
+        }
+        out_path = history_dir / "traffic" / "tomtom" / tr_date / f"{hh_mm}.json.gz"
+        write_json_gz_atomic(out_path, payload)
+
+        state["tomtom_last_epoch"] = round(now_epoch, 1)
+        state["tomtom_day"] = tr_date
+        state["tomtom_day_calls"] = day_calls + calls_made
+        _save_traffic_state(state_path, state)
+
+        print(
+            f"[traffic:tomtom] wrote {out_path} "
+            f"(flow={len(points_out)}, incidents={len(incidents)}, "
+            f"day_calls={state['tomtom_day_calls']}/{daily_cap})"
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"[traffic:tomtom] WARN: {redact_url(str(exc))}", file=sys.stderr)
+        return False
 
 
 def sync_static(
-    customer_id: int, route_spec: str, out_dir: Path, history_dir: Path
+    customer_id: int,
+    route_spec: str,
+    out_dir: Path,
+    history_dir: Path,
+    write_history: bool = True,
 ) -> dict[str, Any]:
     route_index = fetch_route_index(customer_id)
     target_codes = resolve_target_codes(route_spec, route_index)
@@ -614,7 +975,7 @@ def sync_static(
         + ")"
     )
 
-    updated_utc, updated_tr, _, _, _ = now_timestamps()
+    updated_utc, updated_tr, tr_date, _, _ = now_timestamps()
     payload: dict[str, Any] = {
         "schema_version": 2,
         "customer_id": customer_id,
@@ -629,17 +990,42 @@ def sync_static(
     write_json_atomic(out_file, payload)
     print(f"[static] wrote {out_file} ({out_file.stat().st_size} bytes)")
 
+    all_stops_payload: dict[str, Any] | None = None
     try:
-        sync_all_stops(customer_id, out_dir)
+        all_stops_payload = sync_all_stops(customer_id, out_dir)
     except Exception as exc:  # noqa: BLE001
         print(f"[all_stops] ERROR: {exc}", file=sys.stderr)
 
+    ann_payload: dict[str, Any] | None = None
     try:
-        sync_announcements(customer_id, out_dir)
+        ann_payload = sync_announcements(customer_id, out_dir)
     except Exception as exc:  # noqa: BLE001
         print(f"[announcements] ERROR: {exc}", file=sys.stderr)
 
-    ensure_history_schema(history_dir)
+    if write_history:
+        ensure_history_schema(history_dir)
+        snapshots_dir = history_dir / "snapshots"
+        snapshot_if_changed(
+            snapshots_dir, "static", tr_date, payload, payload["routes"], gzip_output=True
+        )
+        if all_stops_payload is not None:
+            snapshot_if_changed(
+                snapshots_dir,
+                "all_stops",
+                tr_date,
+                all_stops_payload,
+                all_stops_payload["stops"],
+                gzip_output=True,
+            )
+        if ann_payload is not None:
+            snapshot_if_changed(
+                snapshots_dir,
+                "announcements",
+                tr_date,
+                ann_payload,
+                ann_payload["items"],
+                gzip_output=False,
+            )
     return payload
 
 
@@ -786,6 +1172,8 @@ def sync_live_once(
     route_spec: str,
     out_dir: Path,
     history_dir: Path,
+    run_hist_file: Path,
+    run_history_records: list[dict[str, Any]],
     static_data: dict[str, Any] | None,
     prev_buses: dict[tuple[str, str], dict[str, Any]],
     fallback_index: dict[str, dict[str, Any]] | None,
@@ -795,7 +1183,7 @@ def sync_live_once(
     ignore_schedule: bool,
     weather: dict[str, Any] | None,
 ) -> tuple[int, dict[str, dict[str, Any]] | None]:
-    updated_utc, updated_tr, tr_date, tr_hour, now_tr = now_timestamps()
+    updated_utc, updated_tr, _, _, now_tr = now_timestamps()
     static_routes = (static_data or {}).get("routes") or {}
     available: dict[str, Any] = dict(static_routes)
 
@@ -941,7 +1329,6 @@ def sync_live_once(
 
     if write_history and (ok_count > 0 or total_buses > 0):
         ensure_history_schema(history_dir)
-        hist_file = history_dir / tr_date / f"{tr_hour}.jsonl"
         hist_record: dict[str, Any] = {
             "ts_utc": updated_utc,
             "ts_tr": updated_tr,
@@ -950,10 +1337,12 @@ def sync_live_once(
         }
         if weather is not None:
             hist_record["w"] = weather
-        append_jsonl(hist_file, hist_record)
+        run_history_records.append(hist_record)
+        write_jsonl_gz_atomic(run_hist_file, run_history_records)
         print(
-            f"[history] appended {hist_file} "
-            f"({active_routes} active routes, {total_buses} buses, {skipped_count} skipped)"
+            f"[history] wrote {run_hist_file} "
+            f"(samples={len(run_history_records)}, {run_hist_file.stat().st_size} bytes, "
+            f"{active_routes} active routes, {total_buses} buses, {skipped_count} skipped)"
         )
 
     print(
@@ -975,6 +1364,8 @@ def sync_live(
     interval: int = 60,
     write_history: bool = True,
     ignore_schedule: bool = False,
+    here_interval: int = 1200,
+    tomtom_interval: int = 600,
 ) -> int:
     if static_data is None:
         static_data = load_static_cache(out_dir)
@@ -989,6 +1380,19 @@ def sync_live(
             f"snow={weather.get('snow')}cm code={weather.get('code')}"
         )
 
+    if customer_id == 4 and write_history:
+        here_key = os.environ.get("HERE_API_KEY", "").strip()
+        if here_key:
+            sync_here_traffic(history_dir, here_key, min_interval_sec=here_interval)
+        tomtom_key = os.environ.get("TOMTOM_API_KEY", "").strip()
+        if tomtom_key:
+            sync_tomtom_traffic(history_dir, tomtom_key, min_interval_sec=tomtom_interval)
+
+    _, _, tr_date, _, start_tr = now_timestamps()
+    run_stamp = start_tr.strftime("%H-%M-%S")
+    run_hist_file = history_dir / tr_date / f"{run_stamp}.jsonl.gz"
+    run_history_records: list[dict[str, Any]] = []
+
     fallback_index: dict[str, dict[str, Any]] | None = None
     any_ok = False
 
@@ -1001,6 +1405,8 @@ def sync_live(
             route_spec=route_spec,
             out_dir=out_dir,
             history_dir=history_dir,
+            run_hist_file=run_hist_file,
+            run_history_records=run_history_records,
             static_data=static_data,
             prev_buses=prev_buses,
             fallback_index=fallback_index,
@@ -1063,7 +1469,19 @@ def parse_args() -> argparse.Namespace:
         "--history-dir",
         type=str,
         default="",
-        help="Directory for hourly JSONL history (default: <out-dir>/history).",
+        help="Directory for gzipped JSONL history (default: <out-dir>/history).",
+    )
+    parser.add_argument(
+        "--here-interval",
+        type=int,
+        default=1200,
+        help="Minimum seconds between HERE Traffic API calls (default: 1200).",
+    )
+    parser.add_argument(
+        "--tomtom-interval",
+        type=int,
+        default=600,
+        help="Minimum seconds between TomTom Traffic API calls (default: 600).",
     )
     parser.add_argument(
         "--ignore-schedule",
@@ -1083,10 +1501,17 @@ def main() -> int:
     args = parse_args()
     out_dir = Path(args.out_dir)
     history_dir = Path(args.history_dir) if args.history_dir.strip() else (out_dir / "history")
+    write_history = not args.no_history
     static_data: dict[str, Any] | None = None
 
     if args.mode in ("static", "both"):
-        static_data = sync_static(args.customer_id, args.routes, out_dir, history_dir)
+        static_data = sync_static(
+            args.customer_id,
+            args.routes,
+            out_dir,
+            history_dir,
+            write_history=write_history,
+        )
 
     if args.mode in ("live", "both"):
         return sync_live(
@@ -1097,8 +1522,10 @@ def main() -> int:
             static_data=static_data,
             samples=args.samples,
             interval=args.interval,
-            write_history=not args.no_history,
+            write_history=write_history,
             ignore_schedule=args.ignore_schedule,
+            here_interval=args.here_interval,
+            tomtom_interval=args.tomtom_interval,
         )
 
     return 0

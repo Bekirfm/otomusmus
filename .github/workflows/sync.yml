@@ -31,7 +31,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,6 +46,8 @@ jobs:
         env:
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
           DATA_REPO: ${{ vars.DATA_REPO || 'Bekirfm/otomusmus-data' }}
+          HERE_API_KEY: ${{ secrets.HERE_API_KEY }}
+          TOMTOM_API_KEY: ${{ secrets.TOMTOM_API_KEY }}
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
             if [ "${{ github.event.schedule }}" = "0 0 * * *" ]; then
@@ -60,12 +62,14 @@ jobs:
             SAMPLES="${{ inputs.samples || '1' }}"
           fi
 
-          HISTORY_ARGS=""
           if [ -n "${DATA_REPO_TOKEN}" ]; then
             echo "Private history repo enabled: ${DATA_REPO}"
             git clone --depth 5 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" ../private-data
             HISTORY_ARGS="--history-dir ../private-data/history"
             echo "USE_PRIVATE_DATA=true" >> "$GITHUB_ENV"
+          else
+            echo "DATA_REPO_TOKEN not set; disabling history writes in public repo"
+            HISTORY_ARGS="--no-history"
           fi
 
           echo "Selected sync mode: ${MODE} (samples=${SAMPLES}, interval=60s)"
@@ -90,8 +94,14 @@ jobs:
           fi
           TS="$(TZ=Europe/Istanbul date +'%Y-%m-%d %H:%M TR')"
           git commit -m "chore(history): sync ${SYNC_MODE} (${TS})"
-          git pull --rebase --autostash
-          git push
+          for i in 1 2 3; do
+            if git pull --rebase --autostash && git push; then
+              exit 0
+            fi
+            echo "Push attempt ${i} failed, retrying..."
+            sleep 3
+          done
+          exit 1
 
       - name: Commit and push updated public data
         shell: bash
@@ -109,5 +119,11 @@ jobs:
           fi
           TS="$(TZ=Europe/Istanbul date +'%Y-%m-%d %H:%M TR')"
           git commit -m "chore(data): sync ${SYNC_MODE} (${TS})"
-          git pull --rebase --autostash
-          git push
+          for i in 1 2 3; do
+            if git pull --rebase --autostash && git push; then
+              exit 0
+            fi
+            echo "Push attempt ${i} failed, retrying..."
+            sleep 3
+          done
+          exit 1
