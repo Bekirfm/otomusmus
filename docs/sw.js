@@ -1,4 +1,4 @@
-const CACHE_NAME = 'isparta-otobus-v1';
+const CACHE_NAME = 'isparta-otobus-v2';
 const PRECACHE_URLS = ['./', './index.html', './data/static_cache.json'];
 
 self.addEventListener('install', (event) => {

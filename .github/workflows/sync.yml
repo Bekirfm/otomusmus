@@ -3,7 +3,7 @@ name: Sync Isparta Bus Data
 on:
   schedule:
     - cron: '0 0 * * *'       # 03:00 TR — statik tarife & durak
-    - cron: '*/20 3-19 * * *' # 06:00-22:40 TR — canlı otobüs
+    - cron: '*/10 3-19 * * *' # 06:00-22:50 TR — her 10 dk'da 10x60sn = dakikada 1 canlı kayıt
   workflow_dispatch:
     inputs:
       mode:
@@ -15,6 +15,11 @@ on:
           - both
           - live
           - static
+      samples:
+        description: 'Number of live samples (60s apart)'
+        required: false
+        default: '1'
+        type: string
 
 permissions:
   contents: write
@@ -26,6 +31,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,15 +47,18 @@ jobs:
           if [ "${{ github.event_name }}" = "schedule" ]; then
             if [ "${{ github.event.schedule }}" = "0 0 * * *" ]; then
               MODE="static"
+              SAMPLES="1"
             else
               MODE="live"
+              SAMPLES="10"
             fi
           else
             MODE="${{ inputs.mode || 'both' }}"
+            SAMPLES="${{ inputs.samples || '1' }}"
           fi
-          echo "Selected sync mode: ${MODE}"
+          echo "Selected sync mode: ${MODE} (samples=${SAMPLES}, interval=60s)"
           echo "SYNC_MODE=${MODE}" >> "$GITHUB_ENV"
-          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "11,37"
+          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "11,37" --samples "${SAMPLES}" --interval 60
 
       - name: Commit and push updated data
         shell: bash
@@ -60,7 +69,7 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/data/static_cache.json docs/data/live.json
+          git add docs/data/
           if git diff --cached --quiet; then
             echo "Nothing staged to commit"
             exit 0

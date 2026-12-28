@@ -761,9 +761,16 @@
             iconSize: null,
             iconAnchor: [40, 14],
           });
+          const speedText =
+            bus.speed_kmh == null
+              ? 'ölçülüyor...'
+              : bus.speed_kmh === 0
+                ? 'Duruyor (0 km/s)'
+                : `${bus.speed_kmh} km/s`;
           const popupHtml =
             `<strong>${escapeHtml(bus.plate)}</strong>` +
             (bus.corner_no ? ` · Köşe ${escapeHtml(bus.corner_no)}` : '') +
+            `<br>Hız: <strong>${escapeHtml(speedText)}</strong>` +
             `<br>En yakın: <strong>${escapeHtml(bus.nearest_stop_name || '-')}</strong>` +
             (bus.nearest_stop_distance_m != null ? ` (${bus.nearest_stop_distance_m} m)` : '') +
             `<br>Son sinyal: ${escapeHtml(bus.last_ts || '-')}`;
@@ -804,6 +811,12 @@
               ? `#${(bus.nearest_stop_sira ?? 0) + 1} ${escapeHtml(bus.nearest_stop_name)}` +
                 (bus.nearest_stop_distance_m != null ? ` · ${bus.nearest_stop_distance_m} m` : '')
               : 'Bilinmiyor';
+            const speedBadge =
+              bus.speed_kmh == null
+                ? 'Hız: ölçülüyor...'
+                : bus.speed_kmh === 0
+                  ? 'Duruyor (0 km/s)'
+                  : `${escapeHtml(bus.speed_kmh)} km/s`;
             return `
               <div class="bus-card" data-bus-key="${escapeHtml(key)}">
                 <div class="bus-top">
@@ -811,6 +824,7 @@
                   ${bus.corner_no ? `<span class="corner">Köşe ${escapeHtml(bus.corner_no)}</span>` : ''}
                 </div>
                 <div class="bus-detail">
+                  <span>Hız: <strong>${speedBadge}</strong></span>
                   <span>Durak: <strong>${stopTxt}</strong></span>
                   <span>Son sinyal: <strong>${escapeHtml(bus.last_ts || '-')}</strong></span>
                 </div>

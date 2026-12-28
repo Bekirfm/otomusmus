@@ -69,13 +69,34 @@ def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-def now_timestamps() -> tuple[str, str]:
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line + "\n")
+
+
+def now_timestamps() -> tuple[str, str, str]:
     now_utc = datetime.now(timezone.utc)
     now_tr = now_utc.astimezone(TR_TZ)
     return (
         now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         now_tr.strftime("%d.%m.%Y %H:%M:%S"),
+        now_tr.strftime("%Y-%m-%d"),
     )
+
+
+def parse_tr_ts(ts_str: str | None) -> float | None:
+    if not ts_str:
+        return None
+    cleaned = str(ts_str).strip()
+    for fmt in ("%d.%m.%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(cleaned, fmt).replace(tzinfo=TR_TZ)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
 
 
 def safe_float(value: Any) -> float | None:
@@ -114,6 +135,53 @@ def haversine_m(lat1: float, lng1: float, lat2: float, lng2: float) -> int:
     dl = math.radians(lng2 - lng1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return int(round(2 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))))
+
+
+def bearing_deg(lat1: float, lng1: float, lat2: float, lng2: float) -> int:
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dl = math.radians(lng2 - lng1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    deg = math.degrees(math.atan2(y, x))
+    return int(round((deg + 360.0) % 360.0)) % 360
+
+
+def compute_kinematics(
+    prev_bus: dict[str, Any] | None,
+    curr_lat: float,
+    curr_lng: float,
+    curr_ts_epoch: float | None,
+) -> tuple[float | None, int | None, bool]:
+    if prev_bus is None:
+        return None, None, True
+
+    prev_ts_epoch = parse_tr_ts(prev_bus.get("last_ts"))
+    prev_lat = safe_float(prev_bus.get("lat"))
+    prev_lng = safe_float(prev_bus.get("lng"))
+    prev_speed = safe_float(prev_bus.get("speed_kmh"))
+    prev_heading_raw = prev_bus.get("heading_deg")
+    prev_heading = (
+        safe_int(prev_heading_raw) if prev_heading_raw is not None and prev_heading_raw != "" else None
+    )
+
+    if prev_ts_epoch is None or curr_ts_epoch is None or prev_lat is None or prev_lng is None:
+        return None, None, True
+
+    dt = curr_ts_epoch - prev_ts_epoch
+    if dt == 0:
+        return prev_speed, prev_heading, False
+
+    if 5 <= dt <= 600:
+        dist_m = haversine_m(prev_lat, prev_lng, curr_lat, curr_lng)
+        if dist_m < 5:
+            return 0.0, prev_heading, True
+        spd = round((dist_m / dt) * 3.6, 1)
+        if spd > 130.0:
+            return None, None, True
+        return spd, bearing_deg(prev_lat, prev_lng, curr_lat, curr_lng), True
+
+    return None, None, True
 
 
 def find_nearest_stop(
@@ -259,7 +327,7 @@ def sync_static(
     if not routes_out:
         raise RuntimeError("No routes were synced into static_cache.json")
 
-    updated_utc, updated_tr = now_timestamps()
+    updated_utc, updated_tr, _ = now_timestamps()
     payload: dict[str, Any] = {
         "schema_version": 1,
         "customer_id": customer_id,
@@ -288,17 +356,39 @@ def load_static_cache(out_dir: Path) -> dict[str, Any] | None:
     return None
 
 
-def sync_live(
+def load_prev_buses(out_dir: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    path = out_dir / "live.json"
+    prev: dict[tuple[str, str], dict[str, Any]] = {}
+    if not path.exists():
+        return prev
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        routes = data.get("routes") if isinstance(data, dict) else None
+        if not isinstance(routes, dict):
+            return prev
+        for code, route_obj in routes.items():
+            for bus in (route_obj or {}).get("buses") or []:
+                plate = str(bus.get("plate") or "").strip()
+                if plate:
+                    prev[(str(code).upper(), plate)] = bus
+    except Exception:  # noqa: BLE001
+        return {}
+    return prev
+
+
+def sync_live_once(
     customer_id: int,
     route_codes: list[str],
     out_dir: Path,
-    static_data: dict[str, Any] | None = None,
-) -> int:
-    if static_data is None:
-        static_data = load_static_cache(out_dir)
-
-    fallback_index: dict[str, dict[str, Any]] | None = None
+    static_data: dict[str, Any] | None,
+    prev_buses: dict[tuple[str, str], dict[str, Any]],
+    fallback_index: dict[str, dict[str, Any]] | None,
+    samples_in_run: int,
+    sample_interval_sec: int,
+    write_history: bool,
+) -> tuple[int, dict[str, dict[str, Any]] | None]:
     routes_out: dict[str, Any] = {}
+    history_routes: dict[str, list[dict[str, Any]]] = {}
     route_order: list[str] = []
     ok_count = 0
 
@@ -351,19 +441,35 @@ def sync_live(
                 raise RuntimeError(str(data.get("mesaj") or "API returned error=true"))
 
             buses: list[dict[str, Any]] = []
+            history_items: list[dict[str, Any]] = []
+
             for b in data.get("otobus_list") or []:
                 lat = safe_float(b.get("lat"))
                 lng = safe_float(b.get("lng"))
                 if lat is None or lng is None or (lat == 0.0 and lng == 0.0):
                     continue
+
+                plate = str(b.get("plaka") or "").strip()
+                last_ts = str(b.get("son_ts") or "").strip()
+                curr_ts_epoch = parse_tr_ts(last_ts)
+                prev_bus = prev_buses.get((code, plate)) if plate else None
+
+                speed_kmh, heading_deg, gps_fresh = compute_kinematics(
+                    prev_bus, lat, lng, curr_ts_epoch
+                )
                 nearest = find_nearest_stop(lat, lng, stops) if stops else None
+
+                # Do NOT store personal driver name ("sofor") in public repo files.
                 bus_entry: dict[str, Any] = {
                     "id": str(b.get("ID") or "").strip(),
-                    "plate": str(b.get("plaka") or "").strip(),
+                    "plate": plate,
                     "corner_no": str(b.get("kose_no") or "").strip(),
                     "lat": round(lat, 6),
                     "lng": round(lng, 6),
-                    "last_ts": str(b.get("son_ts") or "").strip(),
+                    "last_ts": last_ts,
+                    "speed_kmh": speed_kmh,
+                    "heading_deg": heading_deg,
+                    "gps_fresh": gps_fresh,
                     "aktif_durak_sira": str(b.get("aktif_durak_sira") or "").strip(),
                     "aktif_durak_son_giris_ts": str(
                         b.get("aktif_durak_son_giris_ts") or ""
@@ -377,6 +483,31 @@ def sync_live(
                 }
                 buses.append(bus_entry)
 
+                history_items.append(
+                    {
+                        "plate": plate,
+                        "corner_no": bus_entry["corner_no"],
+                        "lat": bus_entry["lat"],
+                        "lng": bus_entry["lng"],
+                        "last_ts": last_ts,
+                        "speed_kmh": speed_kmh,
+                        "heading_deg": heading_deg,
+                        "stop_sira": bus_entry["nearest_stop_sira"],
+                        "stop_code": bus_entry["nearest_stop_code"],
+                        "stop_m": bus_entry["nearest_stop_distance_m"],
+                        "gps_fresh": gps_fresh,
+                    }
+                )
+
+                if plate:
+                    prev_ts_epoch = parse_tr_ts(prev_bus.get("last_ts")) if prev_bus else None
+                    if (
+                        prev_bus is None
+                        or prev_ts_epoch is None
+                        or (curr_ts_epoch is not None and curr_ts_epoch > prev_ts_epoch)
+                    ):
+                        prev_buses[(code, plate)] = bus_entry
+
             routes_out[code] = {
                 "route_no": code,
                 "name": route_name,
@@ -388,8 +519,16 @@ def sync_live(
                 "cache_stale": data.get("cache_stale"),
                 "buses": buses,
             }
+            history_routes[code] = history_items
             ok_count += 1
-            print(f"[live] route={code} sk_id={sk_id} buses={len(buses)}")
+            spd_preview = ", ".join(
+                f"{b['plate']}:{b['speed_kmh'] if b['speed_kmh'] is not None else '-'}km/h"
+                for b in buses
+            )
+            print(
+                f"[live] route={code} sk_id={sk_id} buses={len(buses)}"
+                + (f" [{spd_preview}]" if spd_preview else "")
+            )
         except Exception as exc:  # noqa: BLE001
             routes_out[code] = {
                 "route_no": code,
@@ -402,19 +541,77 @@ def sync_live(
             }
             print(f"[live] ERROR route={code}: {exc}", file=sys.stderr)
 
-    updated_utc, updated_tr = now_timestamps()
+    updated_utc, updated_tr, tr_date = now_timestamps()
     payload: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "customer_id": customer_id,
         "updated_at_utc": updated_utc,
         "updated_at_tr": updated_tr,
+        "sample_interval_sec": sample_interval_sec,
+        "samples_in_run": samples_in_run,
         "route_order": route_order,
         "routes": routes_out,
     }
     out_file = out_dir / "live.json"
     write_json_atomic(out_file, payload)
+
+    if write_history and ok_count > 0:
+        hist_file = out_dir / "history" / f"{tr_date}.jsonl"
+        append_jsonl(
+            hist_file,
+            {
+                "ts_utc": updated_utc,
+                "ts_tr": updated_tr,
+                "routes": history_routes,
+            },
+        )
+        print(f"[history] appended {hist_file}")
+
     print(f"[live] wrote {out_file} ({out_file.stat().st_size} bytes)")
-    return 0 if ok_count > 0 else 1
+    return (0 if ok_count > 0 else 1), fallback_index
+
+
+def sync_live(
+    customer_id: int,
+    route_codes: list[str],
+    out_dir: Path,
+    static_data: dict[str, Any] | None = None,
+    samples: int = 1,
+    interval: int = 60,
+    write_history: bool = True,
+) -> int:
+    if static_data is None:
+        static_data = load_static_cache(out_dir)
+
+    samples = max(1, samples)
+    interval = max(1, interval)
+    prev_buses = load_prev_buses(out_dir)
+    fallback_index: dict[str, dict[str, Any]] | None = None
+    any_ok = False
+
+    for idx in range(samples):
+        loop_start = time.monotonic()
+        if samples > 1:
+            print(f"[live] sample {idx + 1}/{samples} (interval={interval}s)")
+        rc, fallback_index = sync_live_once(
+            customer_id=customer_id,
+            route_codes=route_codes,
+            out_dir=out_dir,
+            static_data=static_data,
+            prev_buses=prev_buses,
+            fallback_index=fallback_index,
+            samples_in_run=samples,
+            sample_interval_sec=interval,
+            write_history=write_history,
+        )
+        if rc == 0:
+            any_ok = True
+        if idx + 1 < samples:
+            elapsed = time.monotonic() - loop_start
+            sleep_for = max(1.0, interval - elapsed)
+            time.sleep(sleep_for)
+
+    return 0 if any_ok else 1
 
 
 def parse_args() -> argparse.Namespace:
@@ -440,6 +637,23 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated route numbers (default: 11,37).",
     )
     parser.add_argument(
+        "--samples",
+        type=int,
+        default=1,
+        help="Number of live snapshots to collect per run (default: 1).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=60,
+        help="Seconds between live samples when --samples > 1 (default: 60).",
+    )
+    parser.add_argument(
+        "--no-history",
+        action="store_true",
+        help="Do not append live snapshots to docs/data/history/YYYY-MM-DD.jsonl.",
+    )
+    parser.add_argument(
         "--out-dir",
         type=str,
         default=str(DEFAULT_OUT_DIR),
@@ -462,7 +676,15 @@ def main() -> int:
         static_data = sync_static(args.customer_id, route_codes, out_dir)
 
     if args.mode in ("live", "both"):
-        return sync_live(args.customer_id, route_codes, out_dir, static_data=static_data)
+        return sync_live(
+            customer_id=args.customer_id,
+            route_codes=route_codes,
+            out_dir=out_dir,
+            static_data=static_data,
+            samples=args.samples,
+            interval=args.interval,
+            write_history=not args.no_history,
+        )
 
     return 0
 
