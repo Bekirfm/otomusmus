@@ -19,29 +19,40 @@ from typing import Any
 
 TR_TZ = timezone(timedelta(hours=3))
 DEFAULT_OUT_DIR = Path(__file__).resolve().parent.parent / "docs" / "data"
-USER_AGENT = "Mozilla/5.0 (compatible; IspartaOtobusSync/2.0)"
+USER_AGENT = "Mozilla/5.0 (compatible; IspartaOtobusSync/3.0)"
 MAX_WORKERS = 6
+OPEN_METEO_URL = (
+    "https://api.open-meteo.com/v1/forecast"
+    "?latitude=37.7648&longitude=30.5566"
+    "&current=temperature_2m,precipitation,rain,snowfall,weather_code,wind_speed_10m"
+    "&timezone=Europe%2FIstanbul"
+)
 GROUP_LABELS = {
     "1": "Hafta İçi",
     "2": "Cumartesi",
     "3": "Pazar",
 }
 HISTORY_SCHEMA = {
-    "version": 2,
-    "path_pattern": "docs/data/history/{YYYY-MM-DD}/{HH}.jsonl",
+    "version": 3,
+    "path_pattern": "{history_dir}/{YYYY-MM-DD}/{HH}.jsonl",
     "timezone": "Europe/Istanbul (UTC+3)",
     "line_keys": {
         "ts_utc": "ISO-8601 UTC timestamp of snapshot",
         "ts_tr": "Local Turkey timestamp (DD.MM.YYYY HH:MM:SS)",
-        "r": "Map of route_no -> list of active bus telemetry objects (empty routes omitted)",
+        "w": "Open-Meteo Isparta weather snapshot {time,temp,prec,rain,snow,code,wind} (optional)",
+        "rm": "Map of active route_no -> [cache_age_seconds, filtered_stale_bus_count]",
+        "r": "Map of route_no -> list of active bus telemetry objects (empty/skipped routes omitted)",
     },
     "bus_keys": {
+        "i": "API vehicle ID",
         "p": "plate (plaka)",
         "c": "corner_no (kose_no)",
         "d": "driver (sofor)",
         "la": "latitude (deg)",
         "ln": "longitude (deg)",
         "t": "GPS last_ts (son_ts)",
+        "as": "aktif_durak_sira (raw server stop/geofence ID)",
+        "ag": "aktif_durak_son_giris_ts (raw stop entry timestamp)",
         "v": "computed speed_kmh (float or null)",
         "h": "computed compass heading_deg (0-359 or null)",
         "s": "nearest_stop_sira (0-based index or null)",
@@ -62,25 +73,31 @@ def build_url(customer_id: int, params: dict[str, Any]) -> str:
     return f"{api_base_url(customer_id)}?{query}"
 
 
-def fetch_json(url: str, timeout: int = 20, retries: int = 2) -> dict[str, Any]:
+def fetch_json(
+    url: str,
+    timeout: int = 20,
+    retries: int = 2,
+    data: bytes | None = None,
+    content_type: str | None = None,
+) -> dict[str, Any]:
     last_error: Exception | None = None
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
     for attempt in range(retries + 1):
         try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/json",
-                },
-            )
+            req = urllib.request.Request(url, data=data, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace").strip()
             if raw.endswith("[]") and raw.startswith("{"):
                 raw = raw[:-2].rstrip()
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise ValueError(f"Expected JSON object, got {type(data).__name__}")
-            return data
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+            return parsed
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if attempt < retries:
@@ -99,10 +116,16 @@ def write_json_atomic(path: Path, payload: dict[str, Any], indent: int | None = 
     os.replace(tmp_path, path)
 
 
-def ensure_history_schema(out_dir: Path) -> None:
-    schema_path = out_dir / "history" / "schema.json"
-    if not schema_path.exists():
-        write_json_atomic(schema_path, HISTORY_SCHEMA, indent=2)
+def ensure_history_schema(history_dir: Path) -> None:
+    schema_path = history_dir / "schema.json"
+    if schema_path.exists():
+        try:
+            existing = json.loads(schema_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and existing.get("version") == HISTORY_SCHEMA["version"]:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+    write_json_atomic(schema_path, HISTORY_SCHEMA, indent=2)
 
 
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -112,7 +135,7 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> None:
         fh.write(line + "\n")
 
 
-def now_timestamps() -> tuple[str, str, str, str]:
+def now_timestamps() -> tuple[str, str, str, str, datetime]:
     now_utc = datetime.now(timezone.utc)
     now_tr = now_utc.astimezone(TR_TZ)
     return (
@@ -120,6 +143,7 @@ def now_timestamps() -> tuple[str, str, str, str]:
         now_tr.strftime("%d.%m.%Y %H:%M:%S"),
         now_tr.strftime("%Y-%m-%d"),
         now_tr.strftime("%H"),
+        now_tr,
     )
 
 
@@ -228,6 +252,74 @@ def compute_kinematics(
         return spd, bearing_deg(prev_lat, prev_lng, curr_lat, curr_lng), True
 
     return None, None, True
+
+
+def is_route_scheduled_now(
+    static_route: dict[str, Any] | None,
+    now_tr: datetime,
+    pre_min: int = 20,
+    post_min: int = 90,
+) -> tuple[bool, str]:
+    if not isinstance(static_route, dict):
+        return True, "no_schedule_data"
+    schedules = static_route.get("schedules")
+    if not isinstance(schedules, dict) or not any(schedules.values()):
+        return True, "no_schedule_data"
+
+    wd = now_tr.weekday()
+    group_id = "1" if wd < 5 else ("2" if wd == 5 else "3")
+    day_list = schedules.get(group_id) or []
+    if not day_list:
+        return False, f"no_service_group_{group_id}"
+
+    mins: list[int] = []
+    for item in day_list:
+        t_str = str(item.get("time") or "").strip() if isinstance(item, dict) else str(item).strip()
+        m = re.match(r"^(\d{1,2}):(\d{2})$", t_str)
+        if m:
+            hh = int(m.group(1)) % 24
+            mm = int(m.group(2))
+            mins.append(hh * 60 + mm)
+
+    if not mins:
+        return True, "unparsed_schedule"
+
+    min_m = min(mins)
+    max_m = max(mins)
+    start = min_m - pre_min
+    end = max_m + post_min
+    cur = now_tr.hour * 60 + now_tr.minute
+
+    if (
+        (start <= cur <= end)
+        or (end >= 1440 and cur <= (end - 1440))
+        or (start < 0 and cur >= (1440 + start))
+    ):
+        return True, "in_window"
+
+    min_t = f"{min_m // 60:02d}:{min_m % 60:02d}"
+    max_t = f"{max_m // 60:02d}:{max_m % 60:02d}"
+    return False, f"outside_{min_t}_{max_t}"
+
+
+def fetch_isparta_weather() -> dict[str, Any] | None:
+    try:
+        data = fetch_json(OPEN_METEO_URL, timeout=12, retries=1)
+        cur = data.get("current")
+        if not isinstance(cur, dict):
+            return None
+        return {
+            "time": cur.get("time"),
+            "temp": cur.get("temperature_2m"),
+            "prec": cur.get("precipitation"),
+            "rain": cur.get("rain"),
+            "snow": cur.get("snowfall"),
+            "code": cur.get("weather_code"),
+            "wind": cur.get("wind_speed_10m"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        print(f"[weather] WARN: {exc}", file=sys.stderr)
+        return None
 
 
 def find_nearest_stop(
@@ -424,7 +516,7 @@ def sync_all_stops(customer_id: int, out_dir: Path) -> int:
         )
 
     stops_out.sort(key=lambda s: (s["name"], s["stop_code"]))
-    updated_utc, updated_tr, _, _ = now_timestamps()
+    updated_utc, updated_tr, _, _, _ = now_timestamps()
     payload: dict[str, Any] = {
         "schema_version": 1,
         "customer_id": customer_id,
@@ -440,8 +532,51 @@ def sync_all_stops(customer_id: int, out_dir: Path) -> int:
     return len(stops_out)
 
 
+def sync_announcements(customer_id: int, out_dir: Path) -> int:
+    url = "https://oimv2.kentekspress.com.tr/m_api_v2/yolcu/Duyurular"
+    body = urllib.parse.urlencode({"hash": "0", "isletmeID": str(customer_id)}).encode("utf-8")
+    data = fetch_json(
+        url,
+        timeout=20,
+        retries=1,
+        data=body,
+        content_type="application/x-www-form-urlencoded",
+    )
+    if data.get("error"):
+        raise RuntimeError(f"Duyurular returned error: {data.get('mesaj')}")
+
+    items_out: list[dict[str, Any]] = []
+    for item in data.get("list") or []:
+        items_out.append(
+            {
+                "id": str(item.get("ID") or "").strip(),
+                "title": str(item.get("baslik") or "").strip(),
+                "detail_html": str(item.get("detay") or "").strip(),
+                "image": item.get("resim"),
+                "link": item.get("link"),
+                "ts": str(item.get("ts") or "").strip(),
+            }
+        )
+
+    updated_utc, updated_tr, _, _, _ = now_timestamps()
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "customer_id": customer_id,
+        "updated_at_utc": updated_utc,
+        "updated_at_tr": updated_tr,
+        "count": len(items_out),
+        "items": items_out,
+    }
+    out_file = out_dir / "announcements.json"
+    write_json_atomic(out_file, payload)
+    print(
+        f"[announcements] wrote {out_file} ({len(items_out)} items, {out_file.stat().st_size} bytes)"
+    )
+    return len(items_out)
+
+
 def sync_static(
-    customer_id: int, route_spec: str, out_dir: Path
+    customer_id: int, route_spec: str, out_dir: Path, history_dir: Path
 ) -> dict[str, Any]:
     route_index = fetch_route_index(customer_id)
     target_codes = resolve_target_codes(route_spec, route_index)
@@ -479,7 +614,7 @@ def sync_static(
         + ")"
     )
 
-    updated_utc, updated_tr, _, _ = now_timestamps()
+    updated_utc, updated_tr, _, _, _ = now_timestamps()
     payload: dict[str, Any] = {
         "schema_version": 2,
         "customer_id": customer_id,
@@ -499,7 +634,12 @@ def sync_static(
     except Exception as exc:  # noqa: BLE001
         print(f"[all_stops] ERROR: {exc}", file=sys.stderr)
 
-    ensure_history_schema(out_dir)
+    try:
+        sync_announcements(customer_id, out_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[announcements] ERROR: {exc}", file=sys.stderr)
+
+    ensure_history_schema(history_dir)
     return payload
 
 
@@ -575,9 +715,12 @@ def fetch_live_route(
         )
         nearest = find_nearest_stop(lat, lng, stops) if stops else None
         driver = str(b.get("sofor") or "").strip()
+        bus_id = str(b.get("ID") or "").strip()
+        aktif_durak_sira = str(b.get("aktif_durak_sira") or "").strip()
+        aktif_durak_son_giris_ts = str(b.get("aktif_durak_son_giris_ts") or "").strip()
 
         bus_entry: dict[str, Any] = {
-            "id": str(b.get("ID") or "").strip(),
+            "id": bus_id,
             "plate": plate,
             "corner_no": str(b.get("kose_no") or "").strip(),
             "driver": driver,
@@ -587,10 +730,8 @@ def fetch_live_route(
             "speed_kmh": speed_kmh,
             "heading_deg": heading_deg,
             "gps_fresh": gps_fresh,
-            "aktif_durak_sira": str(b.get("aktif_durak_sira") or "").strip(),
-            "aktif_durak_son_giris_ts": str(
-                b.get("aktif_durak_son_giris_ts") or ""
-            ).strip(),
+            "aktif_durak_sira": aktif_durak_sira,
+            "aktif_durak_son_giris_ts": aktif_durak_son_giris_ts,
             "nearest_stop_name": nearest["nearest_stop_name"] if nearest else None,
             "nearest_stop_code": nearest["nearest_stop_code"] if nearest else None,
             "nearest_stop_sira": nearest["nearest_stop_sira"] if nearest else None,
@@ -602,12 +743,15 @@ def fetch_live_route(
 
         history_items.append(
             {
+                "i": bus_id,
                 "p": plate,
                 "c": bus_entry["corner_no"],
                 "d": driver,
                 "la": bus_entry["lat"],
                 "ln": bus_entry["lng"],
                 "t": last_ts,
+                "as": aktif_durak_sira,
+                "ag": aktif_durak_son_giris_ts,
                 "v": speed_kmh,
                 "h": heading_deg,
                 "s": bus_entry["nearest_stop_sira"],
@@ -617,17 +761,23 @@ def fetch_live_route(
             }
         )
 
+    cache_age = data.get("cache_age_seconds")
+    stale_filtered = data.get("filtered_stale_bus_count")
+
     return {
         "route_no": code,
         "name": route_name,
         "sk_id": sk_id,
         "ok": True,
+        "skipped": False,
         "bus_count": len(buses),
         "cache_source": data.get("cache_source"),
-        "cache_age_seconds": data.get("cache_age_seconds"),
+        "cache_age_seconds": cache_age,
         "cache_stale": data.get("cache_stale"),
+        "filtered_stale_bus_count": stale_filtered,
         "buses": buses,
         "_history": history_items,
+        "_meta": [cache_age, stale_filtered],
     }
 
 
@@ -635,13 +785,17 @@ def sync_live_once(
     customer_id: int,
     route_spec: str,
     out_dir: Path,
+    history_dir: Path,
     static_data: dict[str, Any] | None,
     prev_buses: dict[tuple[str, str], dict[str, Any]],
     fallback_index: dict[str, dict[str, Any]] | None,
     samples_in_run: int,
     sample_interval_sec: int,
     write_history: bool,
+    ignore_schedule: bool,
+    weather: dict[str, Any] | None,
 ) -> tuple[int, dict[str, dict[str, Any]] | None]:
+    updated_utc, updated_tr, tr_date, tr_hour, now_tr = now_timestamps()
     static_routes = (static_data or {}).get("routes") or {}
     available: dict[str, Any] = dict(static_routes)
 
@@ -663,6 +817,7 @@ def sync_live_once(
 
     tasks: list[tuple[str, int, str, list[dict[str, Any]], dict[str, dict[str, Any]]]] = []
     routes_out: dict[str, Any] = {}
+    skipped_count = 0
 
     for code in target_codes:
         static_route = static_routes.get(code)
@@ -682,112 +837,144 @@ def sync_live_once(
                 "name": route_name,
                 "sk_id": 0,
                 "ok": False,
+                "skipped": False,
                 "error": f"No sk_id for route {code}",
                 "bus_count": 0,
                 "buses": [],
             }
             continue
+
+        if not ignore_schedule:
+            scheduled, reason = is_route_scheduled_now(static_route, now_tr)
+            if not scheduled:
+                skipped_count += 1
+                routes_out[code] = {
+                    "route_no": code,
+                    "name": route_name,
+                    "sk_id": sk_id,
+                    "ok": True,
+                    "skipped": True,
+                    "skip_reason": reason,
+                    "bus_count": 0,
+                    "buses": [],
+                }
+                continue
+
         prev_snapshot = {
             plate: bus for (rc, plate), bus in prev_buses.items() if rc == code
         }
         tasks.append((code, sk_id, route_name, stops, prev_snapshot))
 
     history_routes: dict[str, list[dict[str, Any]]] = {}
+    route_meta: dict[str, list[Any]] = {}
     ok_count = 0
     total_buses = 0
     active_routes = 0
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {
-            executor.submit(fetch_live_route, customer_id, code, sk_id, rname, stops, ps): (
-                code,
-                sk_id,
-                rname,
-            )
-            for code, sk_id, rname, stops, ps in tasks
-        }
-        for fut in as_completed(futures):
-            code, sk_id, rname = futures[fut]
-            try:
-                res = fut.result()
-                hist_items = res.pop("_history", [])
-                routes_out[code] = res
-                ok_count += 1
-                total_buses += res["bus_count"]
-                if res["bus_count"] > 0:
-                    active_routes += 1
-                    history_routes[code] = hist_items
-                for bus_entry in res["buses"]:
-                    plate = bus_entry["plate"]
-                    if not plate:
-                        continue
-                    prev_bus = prev_buses.get((code, plate))
-                    prev_ts = parse_tr_ts(prev_bus.get("last_ts")) if prev_bus else None
-                    curr_ts = parse_tr_ts(bus_entry.get("last_ts"))
-                    if (
-                        prev_bus is None
-                        or prev_ts is None
-                        or (curr_ts is not None and curr_ts > prev_ts)
-                    ):
-                        prev_buses[(code, plate)] = bus_entry
-            except Exception as exc:  # noqa: BLE001
-                routes_out[code] = {
-                    "route_no": code,
-                    "name": rname,
-                    "sk_id": sk_id,
-                    "ok": False,
-                    "error": str(exc),
-                    "bus_count": 0,
-                    "buses": [],
-                }
-                print(f"[live] ERROR route={code}: {exc}", file=sys.stderr)
+    if tasks:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {
+                executor.submit(fetch_live_route, customer_id, code, sk_id, rname, stops, ps): (
+                    code,
+                    sk_id,
+                    rname,
+                )
+                for code, sk_id, rname, stops, ps in tasks
+            }
+            for fut in as_completed(futures):
+                code, sk_id, rname = futures[fut]
+                try:
+                    res = fut.result()
+                    hist_items = res.pop("_history", [])
+                    meta_pair = res.pop("_meta", [None, None])
+                    routes_out[code] = res
+                    ok_count += 1
+                    total_buses += res["bus_count"]
+                    if res["bus_count"] > 0:
+                        active_routes += 1
+                        history_routes[code] = hist_items
+                        route_meta[code] = meta_pair
+                    for bus_entry in res["buses"]:
+                        plate = bus_entry["plate"]
+                        if not plate:
+                            continue
+                        prev_bus = prev_buses.get((code, plate))
+                        prev_ts = parse_tr_ts(prev_bus.get("last_ts")) if prev_bus else None
+                        curr_ts = parse_tr_ts(bus_entry.get("last_ts"))
+                        if (
+                            prev_bus is None
+                            or prev_ts is None
+                            or (curr_ts is not None and curr_ts > prev_ts)
+                        ):
+                            prev_buses[(code, plate)] = bus_entry
+                except Exception as exc:  # noqa: BLE001
+                    routes_out[code] = {
+                        "route_no": code,
+                        "name": rname,
+                        "sk_id": sk_id,
+                        "ok": False,
+                        "skipped": False,
+                        "error": str(exc),
+                        "bus_count": 0,
+                        "buses": [],
+                    }
+                    print(f"[live] ERROR route={code}: {exc}", file=sys.stderr)
 
-    updated_utc, updated_tr, tr_date, tr_hour = now_timestamps()
     ordered_routes = {c: routes_out[c] for c in target_codes if c in routes_out}
     payload: dict[str, Any] = {
-        "schema_version": 3,
+        "schema_version": 4,
         "customer_id": customer_id,
         "updated_at_utc": updated_utc,
         "updated_at_tr": updated_tr,
         "sample_interval_sec": sample_interval_sec,
         "samples_in_run": samples_in_run,
         "route_count": len(target_codes),
+        "skipped_routes": skipped_count,
         "active_routes": active_routes,
         "total_buses": total_buses,
+        "weather": weather,
         "route_order": target_codes,
         "routes": ordered_routes,
     }
     out_file = out_dir / "live.json"
     write_json_atomic(out_file, payload)
 
-    if write_history and ok_count > 0:
-        ensure_history_schema(out_dir)
-        hist_file = out_dir / "history" / tr_date / f"{tr_hour}.jsonl"
-        append_jsonl(
-            hist_file,
-            {
-                "ts_utc": updated_utc,
-                "ts_tr": updated_tr,
-                "r": history_routes,
-            },
+    if write_history and (ok_count > 0 or total_buses > 0):
+        ensure_history_schema(history_dir)
+        hist_file = history_dir / tr_date / f"{tr_hour}.jsonl"
+        hist_record: dict[str, Any] = {
+            "ts_utc": updated_utc,
+            "ts_tr": updated_tr,
+            "rm": route_meta,
+            "r": history_routes,
+        }
+        if weather is not None:
+            hist_record["w"] = weather
+        append_jsonl(hist_file, hist_record)
+        print(
+            f"[history] appended {hist_file} "
+            f"({active_routes} active routes, {total_buses} buses, {skipped_count} skipped)"
         )
-        print(f"[history] appended {hist_file} ({active_routes} active routes, {total_buses} buses)")
 
     print(
-        f"[live] ok={ok_count}/{len(target_codes)} active_routes={active_routes} "
-        f"total_buses={total_buses} wrote={out_file} ({out_file.stat().st_size} bytes)"
+        f"[live] polled={len(tasks)} ok={ok_count} skipped={skipped_count} "
+        f"active_routes={active_routes} total_buses={total_buses} "
+        f"wrote={out_file} ({out_file.stat().st_size} bytes)"
     )
-    return (0 if ok_count > 0 else 1), fallback_index
+    success = (ok_count > 0) or (skipped_count == len(target_codes))
+    return (0 if success else 1), fallback_index
 
 
 def sync_live(
     customer_id: int,
     route_spec: str,
     out_dir: Path,
+    history_dir: Path,
     static_data: dict[str, Any] | None = None,
     samples: int = 1,
     interval: int = 60,
     write_history: bool = True,
+    ignore_schedule: bool = False,
 ) -> int:
     if static_data is None:
         static_data = load_static_cache(out_dir)
@@ -795,6 +982,13 @@ def sync_live(
     samples = max(1, samples)
     interval = max(1, interval)
     prev_buses = load_prev_buses(out_dir)
+    weather = fetch_isparta_weather() if customer_id == 4 else None
+    if weather is not None:
+        print(
+            f"[weather] temp={weather.get('temp')}C rain={weather.get('rain')}mm "
+            f"snow={weather.get('snow')}cm code={weather.get('code')}"
+        )
+
     fallback_index: dict[str, dict[str, Any]] | None = None
     any_ok = False
 
@@ -806,12 +1000,15 @@ def sync_live(
             customer_id=customer_id,
             route_spec=route_spec,
             out_dir=out_dir,
+            history_dir=history_dir,
             static_data=static_data,
             prev_buses=prev_buses,
             fallback_index=fallback_index,
             samples_in_run=samples,
             sample_interval_sec=interval,
             write_history=write_history,
+            ignore_schedule=ignore_schedule,
+            weather=weather,
         )
         if rc == 0:
             any_ok = True
@@ -825,7 +1022,7 @@ def sync_live(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync Isparta bus static cache, all stops, and live locations."
+        description="Sync Isparta bus static cache, all stops, announcements, and live locations."
     )
     parser.add_argument(
         "--mode",
@@ -860,7 +1057,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-history",
         action="store_true",
-        help="Do not append live snapshots to docs/data/history/YYYY-MM-DD/HH.jsonl.",
+        help="Do not append live snapshots to history JSONL.",
+    )
+    parser.add_argument(
+        "--history-dir",
+        type=str,
+        default="",
+        help="Directory for hourly JSONL history (default: <out-dir>/history).",
+    )
+    parser.add_argument(
+        "--ignore-schedule",
+        action="store_true",
+        help="Poll all routes even when outside their timetable window.",
     )
     parser.add_argument(
         "--out-dir",
@@ -874,20 +1082,23 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     out_dir = Path(args.out_dir)
+    history_dir = Path(args.history_dir) if args.history_dir.strip() else (out_dir / "history")
     static_data: dict[str, Any] | None = None
 
     if args.mode in ("static", "both"):
-        static_data = sync_static(args.customer_id, args.routes, out_dir)
+        static_data = sync_static(args.customer_id, args.routes, out_dir, history_dir)
 
     if args.mode in ("live", "both"):
         return sync_live(
             customer_id=args.customer_id,
             route_spec=args.routes,
             out_dir=out_dir,
+            history_dir=history_dir,
             static_data=static_data,
             samples=args.samples,
             interval=args.interval,
             write_history=not args.no_history,
+            ignore_schedule=args.ignore_schedule,
         )
 
     return 0

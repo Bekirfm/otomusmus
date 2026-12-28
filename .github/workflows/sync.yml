@@ -2,7 +2,7 @@ name: Sync Isparta Bus Data
 
 on:
   schedule:
-    - cron: '0 0 * * *'       # 03:00 TR — statik tarife & durak
+    - cron: '0 0 * * *'       # 03:00 TR — statik tarife, durak & duyurular
     - cron: '*/10 3-19 * * *' # 06:00-22:50 TR — her 10 dk'da 10x60sn = dakikada 1 canlı kayıt
   workflow_dispatch:
     inputs:
@@ -43,6 +43,9 @@ jobs:
 
       - name: Run sync script
         shell: bash
+        env:
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          DATA_REPO: ${{ vars.DATA_REPO || 'Bekirfm/otomusmus-data' }}
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
             if [ "${{ github.event.schedule }}" = "0 0 * * *" ]; then
@@ -56,11 +59,41 @@ jobs:
             MODE="${{ inputs.mode || 'both' }}"
             SAMPLES="${{ inputs.samples || '1' }}"
           fi
+
+          HISTORY_ARGS=""
+          if [ -n "${DATA_REPO_TOKEN}" ]; then
+            echo "Private history repo enabled: ${DATA_REPO}"
+            git clone --depth 5 "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git" ../private-data
+            HISTORY_ARGS="--history-dir ../private-data/history"
+            echo "USE_PRIVATE_DATA=true" >> "$GITHUB_ENV"
+          fi
+
           echo "Selected sync mode: ${MODE} (samples=${SAMPLES}, interval=60s)"
           echo "SYNC_MODE=${MODE}" >> "$GITHUB_ENV"
-          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "ALL" --samples "${SAMPLES}" --interval 60
+          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "ALL" --samples "${SAMPLES}" --interval 60 ${HISTORY_ARGS}
 
-      - name: Commit and push updated data
+      - name: Commit and push private history
+        if: ${{ env.USE_PRIVATE_DATA == 'true' }}
+        shell: bash
+        run: |
+          cd ../private-data
+          if [ -z "$(git status --porcelain history/)" ]; then
+            echo "No changes in private-data/history/"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history/
+          if git diff --cached --quiet; then
+            echo "Nothing staged in private-data"
+            exit 0
+          fi
+          TS="$(TZ=Europe/Istanbul date +'%Y-%m-%d %H:%M TR')"
+          git commit -m "chore(history): sync ${SYNC_MODE} (${TS})"
+          git pull --rebase --autostash
+          git push
+
+      - name: Commit and push updated public data
         shell: bash
         run: |
           if [ -z "$(git status --porcelain docs/data/)" ]; then

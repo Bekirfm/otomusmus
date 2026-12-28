@@ -1,19 +1,24 @@
 {
-  "version": 2,
-  "path_pattern": "docs/data/history/{YYYY-MM-DD}/{HH}.jsonl",
+  "version": 3,
+  "path_pattern": "{history_dir}/{YYYY-MM-DD}/{HH}.jsonl",
   "timezone": "Europe/Istanbul (UTC+3)",
   "line_keys": {
     "ts_utc": "ISO-8601 UTC timestamp of snapshot",
     "ts_tr": "Local Turkey timestamp (DD.MM.YYYY HH:MM:SS)",
-    "r": "Map of route_no -> list of active bus telemetry objects (empty routes omitted)"
+    "w": "Open-Meteo Isparta weather snapshot {time,temp,prec,rain,snow,code,wind} (optional)",
+    "rm": "Map of active route_no -> [cache_age_seconds, filtered_stale_bus_count]",
+    "r": "Map of route_no -> list of active bus telemetry objects (empty/skipped routes omitted)"
   },
   "bus_keys": {
+    "i": "API vehicle ID",
     "p": "plate (plaka)",
     "c": "corner_no (kose_no)",
     "d": "driver (sofor)",
     "la": "latitude (deg)",
     "ln": "longitude (deg)",
     "t": "GPS last_ts (son_ts)",
+    "as": "aktif_durak_sira (raw server stop/geofence ID)",
+    "ag": "aktif_durak_son_giris_ts (raw stop entry timestamp)",
     "v": "computed speed_kmh (float or null)",
     "h": "computed compass heading_deg (0-359 or null)",
     "s": "nearest_stop_sira (0-based index or null)",
