@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isparta (customer_id=4) bus data sync script using Python stdlib only."""
+"""Isparta (customer_id=4) full-network bus data sync script (Python stdlib only)."""
 
 from __future__ import annotations
 
@@ -7,21 +7,48 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 TR_TZ = timezone(timedelta(hours=3))
 DEFAULT_OUT_DIR = Path(__file__).resolve().parent.parent / "docs" / "data"
-USER_AGENT = "Mozilla/5.0 (compatible; IspartaOtobusSync/1.0)"
+USER_AGENT = "Mozilla/5.0 (compatible; IspartaOtobusSync/2.0)"
+MAX_WORKERS = 6
 GROUP_LABELS = {
     "1": "Hafta İçi",
     "2": "Cumartesi",
     "3": "Pazar",
+}
+HISTORY_SCHEMA = {
+    "version": 2,
+    "path_pattern": "docs/data/history/{YYYY-MM-DD}/{HH}.jsonl",
+    "timezone": "Europe/Istanbul (UTC+3)",
+    "line_keys": {
+        "ts_utc": "ISO-8601 UTC timestamp of snapshot",
+        "ts_tr": "Local Turkey timestamp (DD.MM.YYYY HH:MM:SS)",
+        "r": "Map of route_no -> list of active bus telemetry objects (empty routes omitted)",
+    },
+    "bus_keys": {
+        "p": "plate (plaka)",
+        "c": "corner_no (kose_no)",
+        "d": "driver (sofor)",
+        "la": "latitude (deg)",
+        "ln": "longitude (deg)",
+        "t": "GPS last_ts (son_ts)",
+        "v": "computed speed_kmh (float or null)",
+        "h": "computed compass heading_deg (0-359 or null)",
+        "s": "nearest_stop_sira (0-based index or null)",
+        "sc": "nearest_stop_code (string or null)",
+        "m": "nearest_stop_distance_m (int or null)",
+        "f": "gps_fresh (1=new GPS tick, 0=same son_ts as previous)",
+    },
 }
 
 
@@ -57,16 +84,25 @@ def fetch_json(url: str, timeout: int = 20, retries: int = 2) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if attempt < retries:
-                time.sleep(2)
+                time.sleep(1.5)
     raise RuntimeError(f"Failed to fetch {url}: {last_error}") from last_error
 
 
-def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def write_json_atomic(path: Path, payload: dict[str, Any], indent: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if indent is None:
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    else:
+        text = json.dumps(payload, ensure_ascii=False, indent=indent)
     tmp_path.write_text(text, encoding="utf-8")
     os.replace(tmp_path, path)
+
+
+def ensure_history_schema(out_dir: Path) -> None:
+    schema_path = out_dir / "history" / "schema.json"
+    if not schema_path.exists():
+        write_json_atomic(schema_path, HISTORY_SCHEMA, indent=2)
 
 
 def append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -76,14 +112,22 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> None:
         fh.write(line + "\n")
 
 
-def now_timestamps() -> tuple[str, str, str]:
+def now_timestamps() -> tuple[str, str, str, str]:
     now_utc = datetime.now(timezone.utc)
     now_tr = now_utc.astimezone(TR_TZ)
     return (
         now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         now_tr.strftime("%d.%m.%Y %H:%M:%S"),
         now_tr.strftime("%Y-%m-%d"),
+        now_tr.strftime("%H"),
     )
+
+
+def natural_route_key(code: str) -> tuple[int, str, str]:
+    m = re.match(r"^(\d+)(.*)$", code.strip().upper())
+    if m:
+        return (int(m.group(1)), m.group(2), code)
+    return (999999, code, code)
 
 
 def parse_tr_ts(ts_str: str | None) -> float | None:
@@ -162,7 +206,9 @@ def compute_kinematics(
     prev_speed = safe_float(prev_bus.get("speed_kmh"))
     prev_heading_raw = prev_bus.get("heading_deg")
     prev_heading = (
-        safe_int(prev_heading_raw) if prev_heading_raw is not None and prev_heading_raw != "" else None
+        safe_int(prev_heading_raw)
+        if prev_heading_raw is not None and prev_heading_raw != ""
+        else None
     )
 
     if prev_ts_epoch is None or curr_ts_epoch is None or prev_lat is None or prev_lng is None:
@@ -224,122 +270,236 @@ def fetch_route_index(customer_id: int) -> dict[str, dict[str, Any]]:
     return index
 
 
-def sync_static(
-    customer_id: int, route_codes: list[str], out_dir: Path
+def match_route_code(raw_code: str, available_codes: dict[str, Any]) -> str | None:
+    code = raw_code.strip().upper()
+    if not code:
+        return None
+    if code in available_codes:
+        return code
+    if code.isdigit():
+        padded = code.zfill(2)
+        if padded in available_codes:
+            return padded
+        stripped = str(int(code))
+        if stripped in available_codes:
+            return stripped
+    return None
+
+
+def resolve_target_codes(route_spec: str, available_codes: dict[str, Any]) -> list[str]:
+    spec = route_spec.strip()
+    if not spec or spec.upper() == "ALL":
+        return sorted(available_codes.keys(), key=natural_route_key)
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in spec.split(","):
+        matched = match_route_code(raw, available_codes)
+        if matched is None:
+            print(f"[warn] route {raw.strip()} not found in index", file=sys.stderr)
+            continue
+        if matched not in seen:
+            seen.add(matched)
+            result.append(matched)
+    return result
+
+
+def fetch_static_route(
+    customer_id: int, code: str, meta: dict[str, Any]
 ) -> dict[str, Any]:
-    route_index = fetch_route_index(customer_id)
-    routes_out: dict[str, Any] = {}
-    route_order: list[str] = []
+    sk_id = resolve_sk_id(meta)
+    route_id = safe_int(meta.get("ID"), 0)
+    name = str(meta.get("adi") or f"Hat {code}").strip()
 
-    for raw_code in route_codes:
-        code = raw_code.strip().upper()
-        if not code:
+    detay_url = build_url(
+        customer_id,
+        {
+            "islem": "guzergah_detay",
+            "hat_no": code,
+            "customer_id": customer_id,
+            "schema": 4,
+        },
+    )
+    detay = fetch_json(detay_url)
+    stops: list[dict[str, Any]] = []
+    for s in detay.get("durak_list") or []:
+        lat = safe_float(s.get("lat"))
+        lng = safe_float(s.get("lng"))
+        if lat is None or lng is None:
             continue
-        meta = route_index.get(code)
-        if meta is None:
-            print(f"[static] WARN: route {code} not found in guzergahlar", file=sys.stderr)
-            continue
-
-        sk_id = resolve_sk_id(meta)
-        route_id = safe_int(meta.get("ID"), 0)
-        name = str(meta.get("adi") or f"Hat {code}").strip()
-
-        detay_url = build_url(
-            customer_id,
+        stops.append(
             {
-                "islem": "guzergah_detay",
-                "hat_no": code,
-                "customer_id": customer_id,
-                "schema": 4,
-            },
+                "id": safe_int(s.get("ID"), 0),
+                "route_stop_id": s.get("route_stop_id"),
+                "stop_code": str(s.get("stop_code") or "").strip(),
+                "name": str(s.get("adi") or "").strip(),
+                "lat": round(lat, 6),
+                "lng": round(lng, 6),
+                "sira": safe_int(s.get("sira"), 0),
+                "target_sira": s.get("target_sira"),
+            }
         )
-        detay = fetch_json(detay_url)
-        stops: list[dict[str, Any]] = []
-        for s in detay.get("durak_list") or []:
-            lat = safe_float(s.get("lat"))
-            lng = safe_float(s.get("lng"))
-            if lat is None or lng is None:
+    stops.sort(key=lambda item: item["sira"])
+
+    raw_poly = detay.get("poligon_list") or detay.get("polyline") or []
+    polyline: list[list[float]] = []
+    for p in raw_poly:
+        lat = safe_float(p.get("lat"))
+        lng = safe_float(p.get("lng"))
+        if lat is not None and lng is not None:
+            polyline.append([round(lat, 6), round(lng, 6)])
+
+    sefer_url = build_url(
+        customer_id,
+        {
+            "islem": "sefer_saatleri",
+            "hat_no": code,
+            "customer_id": customer_id,
+        },
+    )
+    sefer = fetch_json(sefer_url)
+    schedules: dict[str, list[dict[str, str]]] = {}
+    schedule_labels: dict[str, str] = {}
+    for item in sefer.get("list") or []:
+        gid = str(item.get("calisma_saati_grubuID", 1))
+        sefer_saati = str(item.get("sefer_saati") or "").strip()
+        if not sefer_saati:
+            continue
+        note = str(item.get("aciklamalar") or "").strip()
+        schedules.setdefault(gid, []).append({"time": sefer_saati, "note": note})
+        schedule_labels[gid] = GROUP_LABELS.get(gid, f"Grup {gid}")
+
+    for gid in list(schedules.keys()):
+        schedules[gid].sort(key=lambda x: x["time"])
+
+    return {
+        "route_no": code,
+        "id": route_id,
+        "sk_id": sk_id,
+        "name": name,
+        "stop_count": len(stops),
+        "stops": stops,
+        "polyline": polyline,
+        "schedule_labels": schedule_labels,
+        "schedules": schedules,
+        "schedule_notes": str(sefer.get("notlar") or "").strip(),
+    }
+
+
+def sync_all_stops(customer_id: int, out_dir: Path) -> int:
+    url = build_url(
+        customer_id,
+        {"islem": "tum_duraklar", "schema": 4, "customer_id": customer_id},
+    )
+    data = fetch_json(url, timeout=30)
+    if data.get("error"):
+        raise RuntimeError(f"tum_duraklar returned error: {data.get('mesaj')}")
+
+    stops_out: list[dict[str, Any]] = []
+    for item in data.get("list") or []:
+        lat = safe_float(item.get("lat"))
+        lng = safe_float(item.get("lng"))
+        if lat is None or lng is None:
+            continue
+        routes_list: list[dict[str, Any]] = []
+        for g in item.get("guzergahlar") or []:
+            route_no = str(g.get("adi") or "").strip().upper()
+            if not route_no:
                 continue
-            stops.append(
+            routes_list.append(
                 {
-                    "id": safe_int(s.get("ID"), 0),
-                    "route_stop_id": s.get("route_stop_id"),
-                    "stop_code": str(s.get("stop_code") or "").strip(),
-                    "name": str(s.get("adi") or "").strip(),
-                    "lat": round(lat, 6),
-                    "lng": round(lng, 6),
-                    "sira": safe_int(s.get("sira"), 0),
-                    "target_sira": s.get("target_sira"),
+                    "route_no": route_no,
+                    "stop_code": str(g.get("stop_code") or "").strip(),
+                    "target_sira": g.get("target_sira"),
                 }
             )
-        stops.sort(key=lambda item: item["sira"])
-
-        raw_poly = detay.get("poligon_list") or detay.get("polyline") or []
-        polyline: list[list[float]] = []
-        for p in raw_poly:
-            lat = safe_float(p.get("lat"))
-            lng = safe_float(p.get("lng"))
-            if lat is not None and lng is not None:
-                polyline.append([round(lat, 6), round(lng, 6)])
-
-        sefer_url = build_url(
-            customer_id,
+        stops_out.append(
             {
-                "islem": "sefer_saatleri",
-                "hat_no": code,
-                "customer_id": customer_id,
-            },
-        )
-        sefer = fetch_json(sefer_url)
-        schedules: dict[str, list[dict[str, str]]] = {}
-        schedule_labels: dict[str, str] = {}
-        for item in sefer.get("list") or []:
-            gid = str(item.get("calisma_saati_grubuID", 1))
-            sefer_saati = str(item.get("sefer_saati") or "").strip()
-            if not sefer_saati:
-                continue
-            note = str(item.get("aciklamalar") or "").strip()
-            schedules.setdefault(gid, []).append({"time": sefer_saati, "note": note})
-            schedule_labels[gid] = GROUP_LABELS.get(gid, f"Grup {gid}")
-
-        for gid in list(schedules.keys()):
-            schedules[gid].sort(key=lambda x: x["time"])
-
-        route_order.append(code)
-        routes_out[code] = {
-            "route_no": code,
-            "id": route_id,
-            "sk_id": sk_id,
-            "name": name,
-            "stop_count": len(stops),
-            "stops": stops,
-            "polyline": polyline,
-            "schedule_labels": schedule_labels,
-            "schedules": schedules,
-            "schedule_notes": str(sefer.get("notlar") or "").strip(),
-        }
-        total_trips = sum(len(v) for v in schedules.values())
-        print(
-            f"[static] route={code} sk_id={sk_id} stops={len(stops)} "
-            f"polyline={len(polyline)} trips={total_trips}"
+                "id": str(item.get("id") or "").strip(),
+                "stop_code": str(item.get("stop_code") or "").strip(),
+                "name": str(item.get("adi") or "").strip(),
+                "lat": round(lat, 6),
+                "lng": round(lng, 6),
+                "routes": routes_list,
+            }
         )
 
-    if not routes_out:
-        raise RuntimeError("No routes were synced into static_cache.json")
-
-    updated_utc, updated_tr, _ = now_timestamps()
+    stops_out.sort(key=lambda s: (s["name"], s["stop_code"]))
+    updated_utc, updated_tr, _, _ = now_timestamps()
     payload: dict[str, Any] = {
         "schema_version": 1,
         "customer_id": customer_id,
         "city": "Isparta" if customer_id == 4 else f"Bölge {customer_id}",
         "updated_at_utc": updated_utc,
         "updated_at_tr": updated_tr,
+        "stop_count": len(stops_out),
+        "stops": stops_out,
+    }
+    out_file = out_dir / "all_stops.json"
+    write_json_atomic(out_file, payload)
+    print(f"[all_stops] wrote {out_file} ({len(stops_out)} stops, {out_file.stat().st_size} bytes)")
+    return len(stops_out)
+
+
+def sync_static(
+    customer_id: int, route_spec: str, out_dir: Path
+) -> dict[str, Any]:
+    route_index = fetch_route_index(customer_id)
+    target_codes = resolve_target_codes(route_spec, route_index)
+    if not target_codes:
+        raise RuntimeError(f"No routes matched --routes={route_spec!r}")
+
+    routes_out: dict[str, Any] = {}
+    failed: list[str] = []
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = {
+            executor.submit(fetch_static_route, customer_id, code, route_index[code]): code
+            for code in target_codes
+        }
+        for fut in as_completed(futures):
+            code = futures[fut]
+            try:
+                routes_out[code] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                failed.append(code)
+                print(f"[static] ERROR route={code}: {exc}", file=sys.stderr)
+
+    if not routes_out:
+        raise RuntimeError("No routes were synced into static_cache.json")
+
+    route_order = [c for c in target_codes if c in routes_out]
+    total_stops = sum(r["stop_count"] for r in routes_out.values())
+    total_trips = sum(
+        sum(len(v) for v in r["schedules"].values()) for r in routes_out.values()
+    )
+    print(
+        f"[static] synced {len(route_order)}/{len(target_codes)} routes "
+        f"(route_stops_sum={total_stops}, trips={total_trips}"
+        + (f", failed={failed}" if failed else "")
+        + ")"
+    )
+
+    updated_utc, updated_tr, _, _ = now_timestamps()
+    payload: dict[str, Any] = {
+        "schema_version": 2,
+        "customer_id": customer_id,
+        "city": "Isparta" if customer_id == 4 else f"Bölge {customer_id}",
+        "updated_at_utc": updated_utc,
+        "updated_at_tr": updated_tr,
+        "route_count": len(route_order),
         "route_order": route_order,
-        "routes": routes_out,
+        "routes": {c: routes_out[c] for c in route_order},
     }
     out_file = out_dir / "static_cache.json"
     write_json_atomic(out_file, payload)
     print(f"[static] wrote {out_file} ({out_file.stat().st_size} bytes)")
+
+    try:
+        sync_all_stops(customer_id, out_dir)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[all_stops] ERROR: {exc}", file=sys.stderr)
+
+    ensure_history_schema(out_dir)
     return payload
 
 
@@ -376,9 +536,104 @@ def load_prev_buses(out_dir: Path) -> dict[tuple[str, str], dict[str, Any]]:
     return prev
 
 
+def fetch_live_route(
+    customer_id: int,
+    code: str,
+    sk_id: int,
+    route_name: str,
+    stops: list[dict[str, Any]],
+    prev_snapshot: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    url = build_url(
+        customer_id,
+        {
+            "islem": "hat_otobusleri",
+            "sk_id": sk_id,
+            "customer_id": customer_id,
+        },
+    )
+    data = fetch_json(url)
+    if data.get("error"):
+        raise RuntimeError(str(data.get("mesaj") or "API returned error=true"))
+
+    buses: list[dict[str, Any]] = []
+    history_items: list[dict[str, Any]] = []
+
+    for b in data.get("otobus_list") or []:
+        lat = safe_float(b.get("lat"))
+        lng = safe_float(b.get("lng"))
+        if lat is None or lng is None or (lat == 0.0 and lng == 0.0):
+            continue
+
+        plate = str(b.get("plaka") or "").strip()
+        last_ts = str(b.get("son_ts") or "").strip()
+        curr_ts_epoch = parse_tr_ts(last_ts)
+        prev_bus = prev_snapshot.get(plate) if plate else None
+
+        speed_kmh, heading_deg, gps_fresh = compute_kinematics(
+            prev_bus, lat, lng, curr_ts_epoch
+        )
+        nearest = find_nearest_stop(lat, lng, stops) if stops else None
+        driver = str(b.get("sofor") or "").strip()
+
+        bus_entry: dict[str, Any] = {
+            "id": str(b.get("ID") or "").strip(),
+            "plate": plate,
+            "corner_no": str(b.get("kose_no") or "").strip(),
+            "driver": driver,
+            "lat": round(lat, 6),
+            "lng": round(lng, 6),
+            "last_ts": last_ts,
+            "speed_kmh": speed_kmh,
+            "heading_deg": heading_deg,
+            "gps_fresh": gps_fresh,
+            "aktif_durak_sira": str(b.get("aktif_durak_sira") or "").strip(),
+            "aktif_durak_son_giris_ts": str(
+                b.get("aktif_durak_son_giris_ts") or ""
+            ).strip(),
+            "nearest_stop_name": nearest["nearest_stop_name"] if nearest else None,
+            "nearest_stop_code": nearest["nearest_stop_code"] if nearest else None,
+            "nearest_stop_sira": nearest["nearest_stop_sira"] if nearest else None,
+            "nearest_stop_distance_m": (
+                nearest["nearest_stop_distance_m"] if nearest else None
+            ),
+        }
+        buses.append(bus_entry)
+
+        history_items.append(
+            {
+                "p": plate,
+                "c": bus_entry["corner_no"],
+                "d": driver,
+                "la": bus_entry["lat"],
+                "ln": bus_entry["lng"],
+                "t": last_ts,
+                "v": speed_kmh,
+                "h": heading_deg,
+                "s": bus_entry["nearest_stop_sira"],
+                "sc": bus_entry["nearest_stop_code"],
+                "m": bus_entry["nearest_stop_distance_m"],
+                "f": 1 if gps_fresh else 0,
+            }
+        )
+
+    return {
+        "route_no": code,
+        "name": route_name,
+        "sk_id": sk_id,
+        "ok": True,
+        "bus_count": len(buses),
+        "cache_source": data.get("cache_source"),
+        "cache_age_seconds": data.get("cache_age_seconds"),
+        "cache_stale": data.get("cache_stale"),
+        "buses": buses,
+        "_history": history_items,
+    }
+
+
 def sync_live_once(
     customer_id: int,
-    route_codes: list[str],
+    route_spec: str,
     out_dir: Path,
     static_data: dict[str, Any] | None,
     prev_buses: dict[tuple[str, str], dict[str, Any]],
@@ -387,196 +642,147 @@ def sync_live_once(
     sample_interval_sec: int,
     write_history: bool,
 ) -> tuple[int, dict[str, dict[str, Any]] | None]:
+    static_routes = (static_data or {}).get("routes") or {}
+    available: dict[str, Any] = dict(static_routes)
+
+    spec_upper = route_spec.strip().upper()
+    need_index = (not available) or (
+        spec_upper != "ALL"
+        and any(match_route_code(c, available) is None for c in route_spec.split(",") if c.strip())
+    )
+    if need_index:
+        if fallback_index is None:
+            fallback_index = fetch_route_index(customer_id)
+        for k, v in fallback_index.items():
+            available.setdefault(k, v)
+
+    target_codes = resolve_target_codes(route_spec, available)
+    if not target_codes:
+        print(f"[live] ERROR: no routes matched --routes={route_spec!r}", file=sys.stderr)
+        return 1, fallback_index
+
+    tasks: list[tuple[str, int, str, list[dict[str, Any]], dict[str, dict[str, Any]]]] = []
     routes_out: dict[str, Any] = {}
-    history_routes: dict[str, list[dict[str, Any]]] = {}
-    route_order: list[str] = []
-    ok_count = 0
 
-    for raw_code in route_codes:
-        code = raw_code.strip().upper()
-        if not code:
-            continue
-
-        static_route = (static_data or {}).get("routes", {}).get(code)
+    for code in target_codes:
+        static_route = static_routes.get(code)
         sk_id = 0
         route_name = f"Hat {code}"
         stops: list[dict[str, Any]] = []
-
         if isinstance(static_route, dict):
             sk_id = safe_int(static_route.get("sk_id"), 0)
             route_name = str(static_route.get("name") or route_name)
             stops = static_route.get("stops") or []
-
+        if sk_id <= 0 and fallback_index is not None and code in fallback_index:
+            sk_id = resolve_sk_id(fallback_index[code])
+            route_name = str(fallback_index[code].get("adi") or route_name).strip()
         if sk_id <= 0:
-            if fallback_index is None:
-                fallback_index = fetch_route_index(customer_id)
-            meta = fallback_index.get(code)
-            if meta is None:
-                routes_out[code] = {
-                    "route_no": code,
-                    "name": route_name,
-                    "sk_id": 0,
-                    "ok": False,
-                    "error": f"Route {code} not found",
-                    "bus_count": 0,
-                    "buses": [],
-                }
-                route_order.append(code)
-                continue
-            sk_id = resolve_sk_id(meta)
-            route_name = str(meta.get("adi") or route_name).strip()
-
-        route_order.append(code)
-        try:
-            url = build_url(
-                customer_id,
-                {
-                    "islem": "hat_otobusleri",
-                    "sk_id": sk_id,
-                    "customer_id": customer_id,
-                },
-            )
-            data = fetch_json(url)
-            if data.get("error"):
-                raise RuntimeError(str(data.get("mesaj") or "API returned error=true"))
-
-            buses: list[dict[str, Any]] = []
-            history_items: list[dict[str, Any]] = []
-
-            for b in data.get("otobus_list") or []:
-                lat = safe_float(b.get("lat"))
-                lng = safe_float(b.get("lng"))
-                if lat is None or lng is None or (lat == 0.0 and lng == 0.0):
-                    continue
-
-                plate = str(b.get("plaka") or "").strip()
-                last_ts = str(b.get("son_ts") or "").strip()
-                curr_ts_epoch = parse_tr_ts(last_ts)
-                prev_bus = prev_buses.get((code, plate)) if plate else None
-
-                speed_kmh, heading_deg, gps_fresh = compute_kinematics(
-                    prev_bus, lat, lng, curr_ts_epoch
-                )
-                nearest = find_nearest_stop(lat, lng, stops) if stops else None
-
-                # Include API "sofor" field as "driver" in live and history records.
-                driver = str(b.get("sofor") or "").strip()
-                bus_entry: dict[str, Any] = {
-                    "id": str(b.get("ID") or "").strip(),
-                    "plate": plate,
-                    "corner_no": str(b.get("kose_no") or "").strip(),
-                    "driver": driver,
-                    "lat": round(lat, 6),
-                    "lng": round(lng, 6),
-                    "last_ts": last_ts,
-                    "speed_kmh": speed_kmh,
-                    "heading_deg": heading_deg,
-                    "gps_fresh": gps_fresh,
-                    "aktif_durak_sira": str(b.get("aktif_durak_sira") or "").strip(),
-                    "aktif_durak_son_giris_ts": str(
-                        b.get("aktif_durak_son_giris_ts") or ""
-                    ).strip(),
-                    "nearest_stop_name": nearest["nearest_stop_name"] if nearest else None,
-                    "nearest_stop_code": nearest["nearest_stop_code"] if nearest else None,
-                    "nearest_stop_sira": nearest["nearest_stop_sira"] if nearest else None,
-                    "nearest_stop_distance_m": (
-                        nearest["nearest_stop_distance_m"] if nearest else None
-                    ),
-                }
-                buses.append(bus_entry)
-
-                history_items.append(
-                    {
-                        "plate": plate,
-                        "corner_no": bus_entry["corner_no"],
-                        "driver": driver,
-                        "lat": bus_entry["lat"],
-                        "lng": bus_entry["lng"],
-                        "last_ts": last_ts,
-                        "speed_kmh": speed_kmh,
-                        "heading_deg": heading_deg,
-                        "stop_sira": bus_entry["nearest_stop_sira"],
-                        "stop_code": bus_entry["nearest_stop_code"],
-                        "stop_m": bus_entry["nearest_stop_distance_m"],
-                        "gps_fresh": gps_fresh,
-                    }
-                )
-
-                if plate:
-                    prev_ts_epoch = parse_tr_ts(prev_bus.get("last_ts")) if prev_bus else None
-                    if (
-                        prev_bus is None
-                        or prev_ts_epoch is None
-                        or (curr_ts_epoch is not None and curr_ts_epoch > prev_ts_epoch)
-                    ):
-                        prev_buses[(code, plate)] = bus_entry
-
             routes_out[code] = {
                 "route_no": code,
                 "name": route_name,
-                "sk_id": sk_id,
-                "ok": True,
-                "bus_count": len(buses),
-                "cache_source": data.get("cache_source"),
-                "cache_age_seconds": data.get("cache_age_seconds"),
-                "cache_stale": data.get("cache_stale"),
-                "buses": buses,
-            }
-            history_routes[code] = history_items
-            ok_count += 1
-            spd_preview = ", ".join(
-                f"{b['plate']}:{b['speed_kmh'] if b['speed_kmh'] is not None else '-'}km/h"
-                for b in buses
-            )
-            print(
-                f"[live] route={code} sk_id={sk_id} buses={len(buses)}"
-                + (f" [{spd_preview}]" if spd_preview else "")
-            )
-        except Exception as exc:  # noqa: BLE001
-            routes_out[code] = {
-                "route_no": code,
-                "name": route_name,
-                "sk_id": sk_id,
+                "sk_id": 0,
                 "ok": False,
-                "error": str(exc),
+                "error": f"No sk_id for route {code}",
                 "bus_count": 0,
                 "buses": [],
             }
-            print(f"[live] ERROR route={code}: {exc}", file=sys.stderr)
+            continue
+        prev_snapshot = {
+            plate: bus for (rc, plate), bus in prev_buses.items() if rc == code
+        }
+        tasks.append((code, sk_id, route_name, stops, prev_snapshot))
 
-    updated_utc, updated_tr, tr_date = now_timestamps()
+    history_routes: dict[str, list[dict[str, Any]]] = {}
+    ok_count = 0
+    total_buses = 0
+    active_routes = 0
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = {
+            executor.submit(fetch_live_route, customer_id, code, sk_id, rname, stops, ps): (
+                code,
+                sk_id,
+                rname,
+            )
+            for code, sk_id, rname, stops, ps in tasks
+        }
+        for fut in as_completed(futures):
+            code, sk_id, rname = futures[fut]
+            try:
+                res = fut.result()
+                hist_items = res.pop("_history", [])
+                routes_out[code] = res
+                ok_count += 1
+                total_buses += res["bus_count"]
+                if res["bus_count"] > 0:
+                    active_routes += 1
+                    history_routes[code] = hist_items
+                for bus_entry in res["buses"]:
+                    plate = bus_entry["plate"]
+                    if not plate:
+                        continue
+                    prev_bus = prev_buses.get((code, plate))
+                    prev_ts = parse_tr_ts(prev_bus.get("last_ts")) if prev_bus else None
+                    curr_ts = parse_tr_ts(bus_entry.get("last_ts"))
+                    if (
+                        prev_bus is None
+                        or prev_ts is None
+                        or (curr_ts is not None and curr_ts > prev_ts)
+                    ):
+                        prev_buses[(code, plate)] = bus_entry
+            except Exception as exc:  # noqa: BLE001
+                routes_out[code] = {
+                    "route_no": code,
+                    "name": rname,
+                    "sk_id": sk_id,
+                    "ok": False,
+                    "error": str(exc),
+                    "bus_count": 0,
+                    "buses": [],
+                }
+                print(f"[live] ERROR route={code}: {exc}", file=sys.stderr)
+
+    updated_utc, updated_tr, tr_date, tr_hour = now_timestamps()
+    ordered_routes = {c: routes_out[c] for c in target_codes if c in routes_out}
     payload: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "customer_id": customer_id,
         "updated_at_utc": updated_utc,
         "updated_at_tr": updated_tr,
         "sample_interval_sec": sample_interval_sec,
         "samples_in_run": samples_in_run,
-        "route_order": route_order,
-        "routes": routes_out,
+        "route_count": len(target_codes),
+        "active_routes": active_routes,
+        "total_buses": total_buses,
+        "route_order": target_codes,
+        "routes": ordered_routes,
     }
     out_file = out_dir / "live.json"
     write_json_atomic(out_file, payload)
 
     if write_history and ok_count > 0:
-        hist_file = out_dir / "history" / f"{tr_date}.jsonl"
+        ensure_history_schema(out_dir)
+        hist_file = out_dir / "history" / tr_date / f"{tr_hour}.jsonl"
         append_jsonl(
             hist_file,
             {
                 "ts_utc": updated_utc,
                 "ts_tr": updated_tr,
-                "routes": history_routes,
+                "r": history_routes,
             },
         )
-        print(f"[history] appended {hist_file}")
+        print(f"[history] appended {hist_file} ({active_routes} active routes, {total_buses} buses)")
 
-    print(f"[live] wrote {out_file} ({out_file.stat().st_size} bytes)")
+    print(
+        f"[live] ok={ok_count}/{len(target_codes)} active_routes={active_routes} "
+        f"total_buses={total_buses} wrote={out_file} ({out_file.stat().st_size} bytes)"
+    )
     return (0 if ok_count > 0 else 1), fallback_index
 
 
 def sync_live(
     customer_id: int,
-    route_codes: list[str],
+    route_spec: str,
     out_dir: Path,
     static_data: dict[str, Any] | None = None,
     samples: int = 1,
@@ -598,7 +804,7 @@ def sync_live(
             print(f"[live] sample {idx + 1}/{samples} (interval={interval}s)")
         rc, fallback_index = sync_live_once(
             customer_id=customer_id,
-            route_codes=route_codes,
+            route_spec=route_spec,
             out_dir=out_dir,
             static_data=static_data,
             prev_buses=prev_buses,
@@ -619,7 +825,7 @@ def sync_live(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync Isparta bus static cache and live locations."
+        description="Sync Isparta bus static cache, all stops, and live locations."
     )
     parser.add_argument(
         "--mode",
@@ -636,8 +842,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--routes",
         type=str,
-        default="11,37",
-        help="Comma-separated route numbers (default: 11,37).",
+        default="ALL",
+        help="Comma-separated route numbers or ALL (default: ALL).",
     )
     parser.add_argument(
         "--samples",
@@ -654,7 +860,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-history",
         action="store_true",
-        help="Do not append live snapshots to docs/data/history/YYYY-MM-DD.jsonl.",
+        help="Do not append live snapshots to docs/data/history/YYYY-MM-DD/HH.jsonl.",
     )
     parser.add_argument(
         "--out-dir",
@@ -667,21 +873,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    route_codes = [c.strip().upper() for c in args.routes.split(",") if c.strip()]
-    if not route_codes:
-        print("No valid route codes provided.", file=sys.stderr)
-        return 1
-
     out_dir = Path(args.out_dir)
     static_data: dict[str, Any] | None = None
 
     if args.mode in ("static", "both"):
-        static_data = sync_static(args.customer_id, route_codes, out_dir)
+        static_data = sync_static(args.customer_id, args.routes, out_dir)
 
     if args.mode in ("live", "both"):
         return sync_live(
             customer_id=args.customer_id,
-            route_codes=route_codes,
+            route_spec=args.routes,
             out_dir=out_dir,
             static_data=static_data,
             samples=args.samples,

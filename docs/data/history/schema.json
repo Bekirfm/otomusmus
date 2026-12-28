@@ -1,0 +1,24 @@
+{
+  "version": 2,
+  "path_pattern": "docs/data/history/{YYYY-MM-DD}/{HH}.jsonl",
+  "timezone": "Europe/Istanbul (UTC+3)",
+  "line_keys": {
+    "ts_utc": "ISO-8601 UTC timestamp of snapshot",
+    "ts_tr": "Local Turkey timestamp (DD.MM.YYYY HH:MM:SS)",
+    "r": "Map of route_no -> list of active bus telemetry objects (empty routes omitted)"
+  },
+  "bus_keys": {
+    "p": "plate (plaka)",
+    "c": "corner_no (kose_no)",
+    "d": "driver (sofor)",
+    "la": "latitude (deg)",
+    "ln": "longitude (deg)",
+    "t": "GPS last_ts (son_ts)",
+    "v": "computed speed_kmh (float or null)",
+    "h": "computed compass heading_deg (0-359 or null)",
+    "s": "nearest_stop_sira (0-based index or null)",
+    "sc": "nearest_stop_code (string or null)",
+    "m": "nearest_stop_distance_m (int or null)",
+    "f": "gps_fresh (1=new GPS tick, 0=same son_ts as previous)"
+  }
+}

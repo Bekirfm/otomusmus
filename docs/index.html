@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f172a" />
-  <title>Isparta Otobüs Takip · 11 & 37</title>
+  <title>Isparta Otobüs Takip · Tüm Hatlar</title>
   <link
     rel="manifest"
     href="data:application/manifest+json,%7B%22name%22%3A%22Isparta%20Otob%C3%BCs%20Takip%22%2C%22short_name%22%3A%22Otob%C3%BCs%2011%2F37%22%2C%22start_url%22%3A%22.%2F%22%2C%22display%22%3A%22standalone%22%2C%22background_color%22%3A%22%230f172a%22%2C%22theme_color%22%3A%22%230f172a%22%7D"
@@ -141,6 +141,78 @@
     button.btn:hover { background: #30425c; border-color: #475569; }
     button.btn:active { transform: scale(0.98); }
     button.btn:disabled { opacity: 0.6; cursor: not-allowed; }
+
+    .route-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .quick-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .quick-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 12px;
+      color: var(--text);
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .quick-pill:hover { border-color: #475569; }
+    .quick-pill.active {
+      border-color: var(--emerald);
+      background: var(--emerald-dim);
+      color: #6ee7b7;
+    }
+
+    .quick-pill .qp-count {
+      font-size: 0.7rem;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+
+    .quick-pill.has-bus .qp-count {
+      background: rgba(16, 185, 129, 0.22);
+      color: #6ee7b7;
+    }
+
+    .route-select-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    select.route-select {
+      flex: 1;
+      min-width: 240px;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      outline: none;
+      cursor: pointer;
+    }
+
+    select.route-select:focus { border-color: var(--emerald); }
 
     .route-bar {
       display: grid;
@@ -509,9 +581,10 @@
       <div class="brand">
         <div class="brand-icon">32</div>
         <div>
-          <h1>Isparta Otobüs Takip · Hat 11 & 37</h1>
+          <h1>Isparta Otobüs Takip</h1>
           <div class="meta-row">
             <span id="statusPill" class="pill pill-live"><span class="dot"></span>Çevrimiçi</span>
+            <span id="networkSummary">Hatlar yükleniyor...</span>
             <span id="lastUpdated">Veri yükleniyor...</span>
           </div>
         </div>
@@ -519,7 +592,12 @@
       <button id="refreshBtn" class="btn" type="button">Yenile</button>
     </header>
 
-    <section id="routeBar" class="route-bar" aria-label="Hat seçimi"></section>
+    <section class="route-controls" aria-label="Hat seçimi">
+      <div id="quickPills" class="quick-pills"></div>
+      <div class="route-select-row">
+        <select id="allRoutesSelect" class="route-select" aria-label="Tüm hatlar"></select>
+      </div>
+    </section>
 
     <div class="grid-main">
       <section class="card">
@@ -589,9 +667,17 @@
         lastFitRoute: null,
       };
 
+      const PINNED_ROUTES = ['11', '37', '06', '20', '21', '33', '36', '40', '41'];
       const ROUTE_COLORS = {
         '11': '#10b981',
         '37': '#f59e0b',
+        '06': '#38bdf8',
+        '20': '#a78bfa',
+        '21': '#f472b6',
+        '33': '#34d399',
+        '36': '#fb923c',
+        '40': '#60a5fa',
+        '41': '#facc15',
       };
 
       const el = (id) => document.getElementById(id);
@@ -638,6 +724,19 @@
         pill.className = 'pill ' + (online ? 'pill-live' : 'pill-offline');
         pill.innerHTML = `<span class="dot"></span>${online ? 'Çevrimiçi' : 'Çevrimdışı'}`;
 
+        const totalRoutes =
+          state.staticData?.route_count ??
+          state.staticData?.route_order?.length ??
+          state.liveData?.route_count ??
+          0;
+        const totalBuses =
+          state.liveData?.total_buses ??
+          Object.values(state.liveData?.routes || {}).reduce(
+            (sum, r) => sum + (r?.bus_count || 0),
+            0
+          );
+        el('networkSummary').textContent = `${totalRoutes} hat · ${totalBuses} aktif araç`;
+
         const liveTs = state.liveData?.updated_at_tr;
         const rel = relativeTime(state.liveData?.updated_at_utc);
         if (liveTs) {
@@ -665,40 +764,41 @@
       }
 
       function renderRouteBar() {
-        const bar = el('routeBar');
+        const pillsEl = el('quickPills');
+        const selectEl = el('allRoutesSelect');
         const order =
           state.staticData?.route_order ||
           state.liveData?.route_order ||
           Object.keys(state.staticData?.routes || {});
 
         if (!order.length) {
-          bar.innerHTML = '<div class="empty-state">Hat verisi bulunamadı.</div>';
+          pillsEl.innerHTML = '<div class="empty-state">Hat verisi bulunamadı.</div>';
+          selectEl.innerHTML = '';
           return;
         }
 
-        bar.innerHTML = order
+        const pinned = PINNED_ROUTES.filter((code) => order.includes(code));
+        const quickList = pinned.length ? pinned : order.slice(0, 8);
+        if (state.selectedRoute && !quickList.includes(state.selectedRoute) && order.includes(state.selectedRoute)) {
+          quickList.push(state.selectedRoute);
+        }
+
+        pillsEl.innerHTML = quickList
           .map((code) => {
-            const sr = state.staticData?.routes?.[code];
             const lr = state.liveData?.routes?.[code];
-            const name = sr?.name || lr?.name || `Hat ${code}`;
-            const stopCount = sr?.stop_count ?? sr?.stops?.length ?? 0;
             const busCount = lr?.bus_count ?? 0;
             const active = code === state.selectedRoute ? 'active' : '';
-            const countCls = busCount > 0 ? 'bus-count has-bus' : 'bus-count';
+            const busCls = busCount > 0 ? 'has-bus' : '';
             return `
-              <button class="route-pill ${active}" type="button" data-route="${escapeHtml(code)}">
-                <div class="route-badge">${escapeHtml(code)}</div>
-                <div class="route-info">
-                  <div class="route-name">${escapeHtml(name)}</div>
-                  <div class="route-sub">${stopCount} durak</div>
-                </div>
-                <span class="${countCls}">${busCount} araç</span>
+              <button class="quick-pill ${active} ${busCls}" type="button" data-route="${escapeHtml(code)}">
+                <span>${escapeHtml(code)}</span>
+                <span class="qp-count">${busCount}</span>
               </button>
             `;
           })
           .join('');
 
-        bar.querySelectorAll('.route-pill').forEach((btn) => {
+        pillsEl.querySelectorAll('.quick-pill').forEach((btn) => {
           btn.addEventListener('click', () => {
             const code = btn.getAttribute('data-route');
             if (code !== state.selectedRoute) {
@@ -709,6 +809,17 @@
             }
           });
         });
+
+        selectEl.innerHTML = order
+          .map((code) => {
+            const sr = state.staticData?.routes?.[code];
+            const lr = state.liveData?.routes?.[code];
+            const name = sr?.name || lr?.name || `Hat ${code}`;
+            const busCount = lr?.bus_count ?? 0;
+            const sel = code === state.selectedRoute ? 'selected' : '';
+            return `<option value="${escapeHtml(code)}" ${sel}>Hat ${escapeHtml(code)} · ${escapeHtml(name)} (${busCount} araç)</option>`;
+          })
+          .join('');
       }
 
       function renderMap() {
@@ -991,7 +1102,7 @@
               state.staticData?.route_order ||
               state.liveData?.route_order ||
               Object.keys(state.staticData?.routes || {});
-            state.selectedRoute = order[0] || null;
+            state.selectedRoute = order.includes('11') ? '11' : (order[0] || null);
           }
           renderAll();
         } catch (err) {
@@ -1004,6 +1115,15 @@
 
       function bindUI() {
         el('refreshBtn').addEventListener('click', () => loadData(false));
+        el('allRoutesSelect').addEventListener('change', (e) => {
+          const code = e.target.value;
+          if (code && code !== state.selectedRoute) {
+            state.selectedRoute = code;
+            state.selectedGroup = null;
+            state.lastFitRoute = null;
+            renderAll();
+          }
+        });
         el('stopSearch').addEventListener('input', (e) => {
           state.stopQuery = e.target.value;
           renderStops();

@@ -58,7 +58,7 @@ jobs:
           fi
           echo "Selected sync mode: ${MODE} (samples=${SAMPLES}, interval=60s)"
           echo "SYNC_MODE=${MODE}" >> "$GITHUB_ENV"
-          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "11,37" --samples "${SAMPLES}" --interval 60
+          python scripts/sync_data.py --mode "${MODE}" --customer-id 4 --routes "ALL" --samples "${SAMPLES}" --interval 60
 
       - name: Commit and push updated data
         shell: bash
