@@ -14,6 +14,7 @@
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.22/leaflet-maplibre-gl.js"></script>
 <script src="data/replay_data.js"></script>
+<script src="data/replay_smooth.js"></script>
 <style>
   :root {
     --bg: #070b14;
@@ -226,8 +227,14 @@
     <span class="chip" id="togLabels">Hat No</span>
     <span class="chip" id="togStops">625 Durak</span>
     <div class="basemap-row">
+      <div class="basemap-lbl">Hareket Modu</div>
+      <span class="chip active" data-mode="smooth">Yol-Kilitli Kinematik</span>
+      <span class="chip" data-mode="raw">Ham GPS</span>
+    </div>
+    <div class="basemap-row">
       <div class="basemap-lbl">Altlık Harita</div>
       <span class="chip active" data-bm="dark_vector">Koyu Vektör</span>
+      <span class="chip" data-bm="fiord">Fiord</span>
       <span class="chip" data-bm="osm_dark">Koyu Sokak</span>
       <span class="chip" data-bm="satellite">Uydu</span>
     </div>
@@ -293,13 +300,14 @@
     preferCanvas: true
   });
 
-  // 3 API-key-free basemap options: OpenFreeMap Dark (default), OSM CSS Dark, Esri Satellite
+  // 4 API-key-free basemap options: OpenFreeMap Dark (default), Fiord, OSM CSS Dark, Esri Satellite
   let activeBasemap = null;
   function createBasemap(key) {
-    if (key === "dark_vector" && typeof L.maplibreGL === "function") {
+    if ((key === "dark_vector" || key === "fiord") && typeof L.maplibreGL === "function") {
       try {
+        const styleName = key === "fiord" ? "fiord" : "dark";
         return L.maplibreGL({
-          style: "https://tiles.openfreemap.org/styles/dark",
+          style: `https://tiles.openfreemap.org/styles/${styleName}`,
           attribution: "&copy; OpenFreeMap &copy; OpenMapTiles &copy; OSM"
         });
       } catch (e) {
@@ -352,6 +360,53 @@
   window.addEventListener("resize", resizeCanvas);
   resizeCanvas();
 
+  // Decode delta-integer smoothed tracks once at startup (fast, zero main-thread stalls)
+  function decodeSmoothTracks(smoothObj) {
+    if (!smoothObj || !Array.isArray(smoothObj.tracks)) return null;
+    const out = [];
+    for (let ti = 0; ti < smoothObj.tracks.length; ti++) {
+      const tr = smoothObj.tracks[ti];
+      const d = tr.d || [];
+      const gaps = new Set(tr.g || []);
+      const n = d.length >> 2;
+      const pts = new Array(n);
+      let pt = 0, pla = 0, plo = 0;
+      for (let i = 0; i < n; i++) {
+        const base = i << 2;
+        if (i === 0 || gaps.has(i)) {
+          pt = d[base];
+          pla = d[base + 1];
+          plo = d[base + 2];
+        } else {
+          pt += d[base];
+          pla += d[base + 1];
+          plo += d[base + 2];
+        }
+        pts[i] = [pt * 0.1, pla * 1e-5, plo * 1e-5, d[base + 3] * 0.1];
+      }
+      out.push({ r: tr.r, p: tr.p, pts, gaps });
+    }
+    return out;
+  }
+
+  const RAW_TRACKS = DATA.tracks.map((tr) => ({ r: tr.r, p: tr.p, pts: tr.pts, gaps: null }));
+  const SMOOTH_TRACKS = decodeSmoothTracks(window.BUS_REPLAY_SMOOTH);
+  let moveMode = SMOOTH_TRACKS ? "smooth" : "raw";
+  let activeTracks = SMOOTH_TRACKS || RAW_TRACKS;
+
+  function setMoveMode(mode) {
+    if (mode === "smooth" && !SMOOTH_TRACKS) mode = "raw";
+    moveMode = mode;
+    activeTracks = (mode === "smooth") ? SMOOTH_TRACKS : RAW_TRACKS;
+    document.querySelectorAll("[data-mode]").forEach((el) => {
+      el.classList.toggle("active", el.dataset.mode === mode);
+    });
+    const ptTotal = (mode === "smooth" && window.BUS_REPLAY_SMOOTH && window.BUS_REPLAY_SMOOTH.meta)
+      ? window.BUS_REPLAY_SMOOTH.meta.total_points
+      : DATA.total_points;
+    document.getElementById("statPoints").textContent = (ptTotal / 1000).toFixed(1) + "k";
+  }
+
   let simSec = 0;
   let playing = true;
   let speed = 60;
@@ -360,12 +415,15 @@
   let showLabels = false;
   let showStops = false;
   let soloRoute = null;
-  const MAX_GAP_SEC = 360;
+  const MAX_GAP_SEC = 300;
   const TRAIL_SEC = 300;
 
   const scrubber = document.getElementById("scrubber");
   scrubber.max = DATA.duration_sec;
-  document.getElementById("statPoints").textContent = (DATA.total_points / 1000).toFixed(1) + "k";
+  setMoveMode(moveMode);
+  document.querySelectorAll("[data-mode]").forEach((el) => {
+    el.addEventListener("click", () => setMoveMode(el.dataset.mode));
+  });
   const s0 = fmtTR(DATA.t0), sMid = fmtTR(DATA.t0 + Math.floor(DATA.duration_sec / 2)), s1 = fmtTR(DATA.t1);
   document.getElementById("lblStart").textContent = `${s0.date.slice(5)} ${s0.hm}`;
   document.getElementById("lblMid").textContent = `${sMid.date.slice(5)} ${sMid.hm}`;
@@ -474,10 +532,11 @@
 
   function interpTrack(track, t) {
     const pts = track.pts;
+    const gaps = track.gaps;
     const i = findIndex(pts, t);
     if (i < 0) return null;
     const p0 = pts[i];
-    if (i === pts.length - 1) {
+    if (i === pts.length - 1 || (gaps && gaps.has(i + 1))) {
       if (t - p0[0] > 90) return null;
       return { lat: p0[1], lon: p0[2], spd: p0[3], idx: i };
     }
@@ -582,8 +641,8 @@
     let totalActive = 0;
     const dotR = isMobile() ? 4.8 : 4.2;
 
-    for (let i = 0; i < DATA.tracks.length; i++) {
-      const tr = DATA.tracks[i];
+    for (let i = 0; i < activeTracks.length; i++) {
+      const tr = activeTracks[i];
       if (soloRoute !== null && soloRoute !== tr.r) continue;
       const cur = interpTrack(tr, simSec);
       if (!cur) continue;
@@ -595,6 +654,7 @@
 
       if (showTrails && cur.idx >= 0) {
         const pts = tr.pts;
+        const gaps = tr.gaps;
         const tailPts = [[curPt.x, curPt.y, 1.0]];
         let prevT = simSec;
         for (let k = cur.idx; k >= 0; k--) {
@@ -603,6 +663,7 @@
           const p = map.latLngToContainerPoint([pts[k][1], pts[k][2]]);
           tailPts.push([p.x, p.y, Math.max(0, 1.0 - age / TRAIL_SEC)]);
           prevT = pts[k][0];
+          if (gaps && gaps.has(k)) break;
         }
         if (tailPts.length >= 2) {
           ctx.lineCap = "round";
