@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#080d1a" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>Isparta Otobüs Rain Map · 60 FPS Radar</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="data/replay_data.js"></script>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(12, 19, 34, 0.86);
+    --panel-solid: rgba(12, 19, 34, 0.96);
+    --border: rgba(148, 163, 184, 0.18);
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #10b981;
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; width: 100%; background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+    overflow: hidden; touch-action: none;
+  }
+  #map { position: absolute; inset: 0; background: var(--bg); z-index: 1; }
+  #radarCanvas { position: absolute; inset: 0; z-index: 400; pointer-events: none; }
+
+  /* ===== TOP HUD (Desktop card / Mobile sleek AMOLED pill) ===== */
+  .hud-top {
+    position: absolute;
+    top: calc(12px + var(--safe-top));
+    left: 12px;
+    z-index: 500;
+    background: var(--panel);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 12px 15px;
+    min-width: 280px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+  .hud-row-main { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .hud-title { font-size: 13px; font-weight: 700; letter-spacing: 0.2px; display: flex; align-items: center; gap: 7px; }
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); flex-shrink: 0; }
+  .clock-big { font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; color: #fff; margin-top: 3px; line-height: 1.05; }
+  .clock-date { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .stats-row { display: flex; gap: 14px; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--muted); }
+  .stats-row b { color: var(--accent); font-size: 13.5px; }
+  .toggles { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+  .chip {
+    font-size: 11px; padding: 5px 10px; border-radius: 999px; cursor: pointer; user-select: none;
+    border: 1px solid var(--border); background: rgba(30, 41, 59, 0.72); color: var(--muted); transition: all 0.15s;
+  }
+  .chip.active { background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: #fff; }
+  .mobile-actions { display: none; gap: 6px; }
+  .icon-pill {
+    border: 1px solid var(--border); background: rgba(30, 41, 59, 0.85); color: #f8fafc;
+    border-radius: 999px; padding: 6px 11px; font-size: 12px; font-weight: 700;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .icon-pill.active { background: rgba(56, 189, 248, 0.25); border-color: var(--accent); color: #fff; }
+
+  /* ===== ROUTE LEGEND (Desktop right sidebar / Mobile bottom sheet) ===== */
+  .legend {
+    position: absolute; top: calc(12px + var(--safe-top)); right: 12px; bottom: 96px; width: 224px; z-index: 520;
+    background: var(--panel); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border); border-radius: 16px;
+    display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s;
+  }
+  .legend-hdr {
+    padding: 11px 13px; font-size: 12px; font-weight: 700; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .legend-hdr-btns { display: flex; gap: 6px; }
+  .legend-hdr button {
+    background: rgba(56, 189, 248, 0.18); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 8px; padding: 4px 9px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .btn-close-sheet { display: none; background: rgba(148, 163, 184, 0.16) !important; color: #e2e8f0 !important; border-color: var(--border) !important; }
+  .legend-list { overflow-y: auto; padding: 6px; flex: 1; -webkit-overflow-scrolling: touch; }
+  .legend-list::-webkit-scrollbar { width: 5px; }
+  .legend-list::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.3); border-radius: 4px; }
+  .r-item {
+    display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 10px;
+    cursor: pointer; font-size: 12px; transition: background 0.12s;
+  }
+  .r-item:hover { background: rgba(255, 255, 255, 0.06); }
+  .r-item.dim { opacity: 0.28; }
+  .r-item.selected { background: rgba(56, 189, 248, 0.2); outline: 1px solid rgba(56, 189, 248, 0.5); }
+  .r-swatch { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
+  .r-no { font-weight: 800; min-width: 34px; color: #fff; }
+  .r-name { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .r-cnt { font-size: 11px; font-variant-numeric: tabular-nums; color: var(--accent); min-width: 18px; text-align: right; font-weight: 700; }
+
+  /* ===== BOTTOM RAIN MAP BAR ===== */
+  .bar-bottom {
+    position: absolute; left: 12px; right: 12px; bottom: calc(12px + var(--safe-bottom)); z-index: 500;
+    background: var(--panel); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    border: 1px solid var(--border); border-radius: 18px;
+    padding: 11px 15px; display: flex; align-items: center; gap: 13px;
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.6);
+  }
+  .btn-play {
+    width: 44px; height: 44px; border-radius: 50%; border: none; cursor: pointer;
+    background: var(--accent); color: #070b14; font-size: 17px; font-weight: 900;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    box-shadow: 0 0 20px rgba(56, 189, 248, 0.45);
+  }
+  .btn-play:active { transform: scale(0.94); }
+  .speed-group { display: flex; gap: 4px; flex-shrink: 0; }
+  .btn-spd {
+    background: rgba(30, 41, 59, 0.85); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 9px; padding: 6px 9px; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .btn-spd.active { background: rgba(56, 189, 248, 0.26); color: #fff; border-color: var(--accent); }
+  .scrubber-wrap { flex: 1; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  #scrubber { width: 100%; accent-color: var(--accent); cursor: pointer; height: 8px; }
+  .scrub-labels { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  /* ===== TOOLTIP (Hover desktop / Tap mobile) ===== */
+  #tooltip {
+    position: absolute; z-index: 600; pointer-events: none; display: none;
+    background: var(--panel-solid); border: 1px solid var(--accent);
+    border-radius: 12px; padding: 9px 12px; font-size: 12px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.7); min-width: 180px;
+  }
+  #tooltip .tt-hdr { font-weight: 800; font-size: 13px; margin-bottom: 3px; display: flex; align-items: center; gap: 6px; }
+  #tooltip .tt-sub { color: var(--muted); font-size: 11.5px; }
+
+  .leaflet-control-attribution { background: rgba(7, 11, 20, 0.65) !important; color: #64748b !important; font-size: 9.5px !important; }
+  .leaflet-control-attribution a { color: #94a3b8 !important; }
+
+  /* ===== MOBILE / REALME 12 PRO+ AMOLED LAYOUT (<= 768px) ===== */
+  @media (max-width: 768px) {
+    .hud-top {
+      left: 10px; right: 10px; min-width: 0;
+      padding: 10px 12px; border-radius: 18px;
+    }
+    .clock-big { font-size: 21px; margin-top: 0; }
+    .clock-date { font-size: 10.5px; }
+    .hud-desktop-meta { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+    .stats-row { margin-top: 6px; padding-top: 6px; gap: 12px; font-size: 11px; }
+    .stats-row b { font-size: 12.5px; }
+    .mobile-actions { display: flex; }
+    .toggles { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+    .toggles.open { display: flex; }
+
+    /* Bottom sheet route picker */
+    .legend {
+      top: auto; left: 10px; right: 10px; bottom: calc(10px + var(--safe-bottom));
+      width: auto; height: 58vh; border-radius: 22px;
+      background: var(--panel-solid);
+      transform: translateY(115%); opacity: 0; pointer-events: none;
+    }
+    .legend.open {
+      transform: translateY(0); opacity: 1; pointer-events: auto;
+    }
+    .btn-close-sheet { display: inline-block; }
+    .legend-list {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 5px; padding: 8px;
+    }
+    .r-item { background: rgba(30, 41, 59, 0.55); padding: 9px 10px; border-radius: 12px; }
+
+    /* Compact thumb-friendly bottom player */
+    .bar-bottom {
+      left: 10px; right: 10px; bottom: calc(10px + var(--safe-bottom));
+      padding: 10px 12px; border-radius: 20px;
+      flex-wrap: wrap; gap: 8px 10px;
+    }
+    .btn-play { width: 46px; height: 46px; font-size: 18px; }
+    .scrubber-wrap { order: 1; flex: 1 1 calc(100% - 62px); }
+    #scrubber { height: 14px; }
+    .speed-group {
+      order: 2; width: 100%; justify-content: space-between;
+      padding-top: 2px;
+    }
+    .btn-spd { flex: 1; text-align: center; padding: 7px 4px; font-size: 11.5px; }
+    .leaflet-control-zoom { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<canvas id="radarCanvas"></canvas>
+
+<div class="hud-top">
+  <div class="hud-row-main">
+    <div>
+      <div class="hud-title"><span class="live-dot"></span> Isparta Rain Map</div>
+      <div class="hud-desktop-meta">
+        <div class="clock-big" id="clockTime">--:--:--</div>
+        <div class="clock-date" id="clockDate">Yükleniyor...</div>
+      </div>
+    </div>
+    <div class="mobile-actions">
+      <button class="icon-pill" id="btnToggleOpts">⚙</button>
+      <button class="icon-pill" id="btnOpenRoutes">36 Hat</button>
+    </div>
+  </div>
+
+  <div class="stats-row">
+    <div>Araç: <b id="statBuses">0</b></div>
+    <div>Hat: <b id="statRoutes">0</b></div>
+    <div>GPS: <b id="statPoints">0</b></div>
+  </div>
+
+  <div class="toggles" id="togglesBox">
+    <span class="chip active" id="togTrails">İz Kuyruğu</span>
+    <span class="chip active" id="togPaths">Güzergahlar</span>
+    <span class="chip" id="togLabels">Hat No</span>
+    <span class="chip" id="togStops">625 Durak</span>
+  </div>
+</div>
+
+<div class="legend" id="legendSheet">
+  <div class="legend-hdr">
+    <span id="legendTitle">36 Hat (Solo için dokun)</span>
+    <div class="legend-hdr-btns">
+      <button id="btnAllRoutes">Tümü</button>
+      <button class="btn-close-sheet" id="btnCloseSheet">✕</button>
+    </div>
+  </div>
+  <div class="legend-list" id="legendList"></div>
+</div>
+
+<div class="bar-bottom">
+  <button class="btn-play" id="btnPlay" title="Oynat / Duraklat (Space)">❚❚</button>
+  <div class="scrubber-wrap">
+    <input type="range" id="scrubber" min="0" max="100" value="0" step="1" />
+    <div class="scrub-labels">
+      <span id="lblStart">--</span>
+      <span id="lblMid">--</span>
+      <span id="lblEnd">--</span>
+    </div>
+  </div>
+  <div class="speed-group">
+    <button class="btn-spd" data-spd="10">10×</button>
+    <button class="btn-spd" data-spd="30">30×</button>
+    <button class="btn-spd active" data-spd="60">60×</button>
+    <button class="btn-spd" data-spd="120">120×</button>
+    <button class="btn-spd" data-spd="300">300×</button>
+  </div>
+</div>
+
+<div id="tooltip"></div>
+
+<script>
+(function () {
+  const DATA = window.BUS_REPLAY_DATA;
+  if (!DATA) {
+    document.getElementById("clockDate").textContent = "Hata: replay_data.js yüklenemedi!";
+    return;
+  }
+
+  const isMobile = () => window.innerWidth <= 768;
+
+  function fmtTR(epochSec) {
+    const d = new Date((epochSec + 3 * 3600) * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return {
+      date: `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())}`,
+      time: `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`,
+      hm: `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`
+    };
+  }
+
+  const map = L.map("map", {
+    center: [37.777, 30.546],
+    zoom: isMobile() ? 12 : 13,
+    zoomControl: false,
+    preferCanvas: true
+  });
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+    attribution: "&copy; OSM &copy; CARTO",
+    subdomains: "abcd",
+    maxZoom: 19
+  }).addTo(map);
+  L.control.zoom({ position: "bottomleft" }).addTo(map);
+
+  const canvas = document.getElementById("radarCanvas");
+  const ctx = canvas.getContext("2d");
+
+  function resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    canvas.width = window.innerWidth * dpr;
+    canvas.height = window.innerHeight * dpr;
+    canvas.style.width = window.innerWidth + "px";
+    canvas.style.height = window.innerHeight + "px";
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resizeCanvas);
+  resizeCanvas();
+
+  let simSec = 0;
+  let playing = true;
+  let speed = 60;
+  let showTrails = true;
+  let showPaths = true;
+  let showLabels = false;
+  let showStops = false;
+  let soloRoute = null;
+  const MAX_GAP_SEC = 360;
+  const TRAIL_SEC = 300;
+
+  const scrubber = document.getElementById("scrubber");
+  scrubber.max = DATA.duration_sec;
+  document.getElementById("statPoints").textContent = (DATA.total_points / 1000).toFixed(1) + "k";
+  const s0 = fmtTR(DATA.t0), sMid = fmtTR(DATA.t0 + Math.floor(DATA.duration_sec / 2)), s1 = fmtTR(DATA.t1);
+  document.getElementById("lblStart").textContent = `${s0.date.slice(5)} ${s0.hm}`;
+  document.getElementById("lblMid").textContent = `${sMid.date.slice(5)} ${sMid.hm}`;
+  document.getElementById("lblEnd").textContent = `${s1.date.slice(5)} ${s1.hm}`;
+
+  // Mobile drawers
+  const legendSheet = document.getElementById("legendSheet");
+  const btnOpenRoutes = document.getElementById("btnOpenRoutes");
+  const btnCloseSheet = document.getElementById("btnCloseSheet");
+  const btnToggleOpts = document.getElementById("btnToggleOpts");
+  const togglesBox = document.getElementById("togglesBox");
+
+  btnOpenRoutes.addEventListener("click", () => {
+    legendSheet.classList.toggle("open");
+    btnOpenRoutes.classList.toggle("active", legendSheet.classList.contains("open"));
+  });
+  btnCloseSheet.addEventListener("click", () => {
+    legendSheet.classList.remove("open");
+    btnOpenRoutes.classList.remove("active");
+  });
+  btnToggleOpts.addEventListener("click", () => {
+    togglesBox.classList.toggle("open");
+    btnToggleOpts.classList.toggle("active", togglesBox.classList.contains("open"));
+  });
+
+  // Legend items
+  const legendList = document.getElementById("legendList");
+  const legendItems = [];
+  const legendCntEls = [];
+  DATA.routes.forEach((rt, idx) => {
+    const el = document.createElement("div");
+    el.className = "r-item";
+    el.innerHTML = `<span class="r-swatch" style="background:${rt.color};box-shadow:0 0 8px ${rt.color}"></span>`
+      + `<span class="r-no">${rt.no}</span>`
+      + `<span class="r-name" title="${rt.name}">${rt.name}</span>`
+      + `<span class="r-cnt"></span>`;
+    el.addEventListener("click", () => {
+      soloRoute = (soloRoute === idx) ? null : idx;
+      updateLegendHighlight();
+      if (isMobile()) {
+        legendSheet.classList.remove("open");
+        btnOpenRoutes.classList.remove("active");
+      }
+    });
+    legendList.appendChild(el);
+    legendItems.push(el);
+    legendCntEls.push(el.querySelector(".r-cnt"));
+  });
+
+  function updateLegendHighlight() {
+    legendItems.forEach((el, idx) => {
+      el.classList.toggle("selected", soloRoute === idx);
+      el.classList.toggle("dim", soloRoute !== null && soloRoute !== idx);
+    });
+    btnOpenRoutes.textContent = soloRoute !== null ? `Hat ${DATA.routes[soloRoute].no}` : `${DATA.routes.length} Hat`;
+  }
+  document.getElementById("btnAllRoutes").addEventListener("click", () => {
+    soloRoute = null;
+    updateLegendHighlight();
+    if (isMobile()) {
+      legendSheet.classList.remove("open");
+      btnOpenRoutes.classList.remove("active");
+    }
+  });
+
+  // Playback controls
+  const btnPlay = document.getElementById("btnPlay");
+  function togglePlay() {
+    playing = !playing;
+    btnPlay.textContent = playing ? "❚❚" : "▶";
+  }
+  btnPlay.addEventListener("click", togglePlay);
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+  });
+  document.querySelectorAll(".btn-spd").forEach((b) => {
+    b.addEventListener("click", () => {
+      speed = Number(b.dataset.spd);
+      document.querySelectorAll(".btn-spd").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+    });
+  });
+  scrubber.addEventListener("input", () => { simSec = Number(scrubber.value); });
+
+  function bindChip(id, getter, setter) {
+    const el = document.getElementById(id);
+    el.addEventListener("click", () => {
+      setter(!getter());
+      el.classList.toggle("active", getter());
+    });
+  }
+  bindChip("togTrails", () => showTrails, (v) => showTrails = v);
+  bindChip("togPaths",  () => showPaths,  (v) => showPaths = v);
+  bindChip("togLabels", () => showLabels, (v) => showLabels = v);
+  bindChip("togStops",  () => showStops,  (v) => showStops = v);
+
+  function findIndex(pts, t) {
+    let lo = 0, hi = pts.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (pts[mid][0] <= t) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return hi;
+  }
+
+  function interpTrack(track, t) {
+    const pts = track.pts;
+    const i = findIndex(pts, t);
+    if (i < 0) return null;
+    const p0 = pts[i];
+    if (i === pts.length - 1) {
+      if (t - p0[0] > 90) return null;
+      return { lat: p0[1], lon: p0[2], spd: p0[3], idx: i };
+    }
+    const p1 = pts[i + 1];
+    const dt = p1[0] - p0[0];
+    if (dt <= 0 || dt > MAX_GAP_SEC) {
+      if (t - p0[0] <= 60) return { lat: p0[1], lon: p0[2], spd: p0[3], idx: i };
+      return null;
+    }
+    const f = (t - p0[0]) / dt;
+    return {
+      lat: p0[1] + (p1[1] - p0[1]) * f,
+      lon: p0[2] + (p1[2] - p0[2]) * f,
+      spd: p0[3] + (p1[3] - p0[3]) * f,
+      idx: i
+    };
+  }
+
+  // Hover (desktop) & Tap (mobile) bus inspector
+  let activeRendered = [];
+  const tooltip = document.getElementById("tooltip");
+  let tapTimer = null;
+
+  function showBusAt(mx, my, radiusPx) {
+    let best = null, bestD2 = radiusPx * radiusPx;
+    for (let i = 0; i < activeRendered.length; i++) {
+      const b = activeRendered[i];
+      const dx = b.x - mx, dy = b.y - my;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) { bestD2 = d2; best = b; }
+    }
+    if (best) {
+      const rt = DATA.routes[best.r];
+      tooltip.style.display = "block";
+      tooltip.style.left = Math.max(10, Math.min(mx + 12, window.innerWidth - 200)) + "px";
+      tooltip.style.top = Math.max(my - 64, 70) + "px";
+      tooltip.innerHTML = `<div class="tt-hdr"><span class="r-swatch" style="background:${rt.color}"></span> Hat ${rt.no} · ${best.p}</div>`
+        + `<div class="tt-sub">${rt.name}</div>`
+        + `<div class="tt-sub" style="color:#38bdf8;margin-top:2px;font-weight:700;">Hız: ${best.spd.toFixed(1)} km/s</div>`;
+      return true;
+    }
+    tooltip.style.display = "none";
+    return false;
+  }
+
+  window.addEventListener("mousemove", (e) => {
+    if (!isMobile()) showBusAt(e.clientX, e.clientY, 13);
+  });
+  map.on("click", (ev) => {
+    const pt = ev.containerPoint;
+    if (showBusAt(pt.x, pt.y, 26)) {
+      clearTimeout(tapTimer);
+      tapTimer = setTimeout(() => { tooltip.style.display = "none"; }, 3500);
+    }
+  });
+
+  let lastFrame = performance.now();
+  let lastUiUpdate = 0;
+
+  function render(now) {
+    const dtMs = Math.min(now - lastFrame, 100);
+    lastFrame = now;
+
+    if (playing) {
+      simSec += (dtMs / 1000) * speed;
+      if (simSec > DATA.duration_sec) simSec = 0;
+    }
+
+    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+    if (showPaths) {
+      ctx.lineWidth = isMobile() ? 1.4 : 1.6;
+      for (let r = 0; r < DATA.routes.length; r++) {
+        if (soloRoute !== null && soloRoute !== r) continue;
+        const rt = DATA.routes[r];
+        if (!rt.path || rt.path.length < 2) continue;
+        ctx.strokeStyle = rt.color;
+        ctx.globalAlpha = soloRoute === r ? 0.6 : 0.16;
+        ctx.beginPath();
+        for (let k = 0; k < rt.path.length; k++) {
+          const pt = map.latLngToContainerPoint(rt.path[k]);
+          if (k === 0) ctx.moveTo(pt.x, pt.y);
+          else ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1.0;
+    }
+
+    if (showStops) {
+      ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+      for (let i = 0; i < DATA.stops.length; i++) {
+        const s = DATA.stops[i];
+        const pt = map.latLngToContainerPoint([s[0], s[1]]);
+        if (pt.x < -5 || pt.x > window.innerWidth + 5 || pt.y < -5 || pt.y > window.innerHeight + 5) continue;
+        ctx.fillRect(pt.x - 1.2, pt.y - 1.2, 2.4, 2.4);
+      }
+    }
+
+    const routeCounts = new Int32Array(DATA.routes.length);
+    activeRendered = [];
+    let totalActive = 0;
+    const dotR = isMobile() ? 4.8 : 4.2;
+
+    for (let i = 0; i < DATA.tracks.length; i++) {
+      const tr = DATA.tracks[i];
+      if (soloRoute !== null && soloRoute !== tr.r) continue;
+      const cur = interpTrack(tr, simSec);
+      if (!cur) continue;
+
+      totalActive++;
+      routeCounts[tr.r]++;
+      const rt = DATA.routes[tr.r];
+      const curPt = map.latLngToContainerPoint([cur.lat, cur.lon]);
+
+      if (showTrails && cur.idx >= 0) {
+        const pts = tr.pts;
+        const tailPts = [[curPt.x, curPt.y, 1.0]];
+        let prevT = simSec;
+        for (let k = cur.idx; k >= 0; k--) {
+          const age = simSec - pts[k][0];
+          if (age > TRAIL_SEC || (prevT - pts[k][0]) > MAX_GAP_SEC) break;
+          const p = map.latLngToContainerPoint([pts[k][1], pts[k][2]]);
+          tailPts.push([p.x, p.y, Math.max(0, 1.0 - age / TRAIL_SEC)]);
+          prevT = pts[k][0];
+        }
+        if (tailPts.length >= 2) {
+          ctx.lineCap = "round";
+          for (let k = 0; k < tailPts.length - 1; k++) {
+            const a = tailPts[k], b = tailPts[k + 1];
+            ctx.strokeStyle = rt.color;
+            ctx.globalAlpha = b[2] * 0.68;
+            ctx.lineWidth = 1.6 + b[2] * 3.2;
+            ctx.beginPath();
+            ctx.moveTo(a[0], a[1]);
+            ctx.lineTo(b[0], b[1]);
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 1.0;
+        }
+      }
+
+      ctx.beginPath();
+      ctx.fillStyle = rt.color;
+      ctx.globalAlpha = 0.28;
+      ctx.arc(curPt.x, curPt.y, dotR * 2.1, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.globalAlpha = 1.0;
+      ctx.fillStyle = rt.color;
+      ctx.arc(curPt.x, curPt.y, dotR, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.fillStyle = "#ffffff";
+      ctx.arc(curPt.x, curPt.y, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (showLabels) {
+        ctx.font = "700 10px Segoe UI, sans-serif";
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillText(rt.no, curPt.x + 7, curPt.y + 3);
+      }
+
+      activeRendered.push({ x: curPt.x, y: curPt.y, r: tr.r, p: tr.p, spd: cur.spd });
+    }
+
+    if (now - lastUiUpdate > 100) {
+      lastUiUpdate = now;
+      scrubber.value = Math.floor(simSec);
+      const t = fmtTR(DATA.t0 + Math.floor(simSec));
+      document.getElementById("clockTime").textContent = t.time;
+      document.getElementById("clockDate").textContent = `${t.date} · TR`;
+      document.getElementById("statBuses").textContent = totalActive;
+      let activeRoutes = 0;
+      for (let r = 0; r < routeCounts.length; r++) {
+        if (routeCounts[r] > 0) activeRoutes++;
+        legendCntEls[r].textContent = routeCounts[r] || "";
+      }
+      document.getElementById("statRoutes").textContent = activeRoutes;
+    }
+
+    requestAnimationFrame(render);
+  }
+
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>
