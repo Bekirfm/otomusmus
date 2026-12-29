@@ -9,7 +9,10 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <title>Isparta Otobüs Rain Map · 60 FPS Radar</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.22/leaflet-maplibre-gl.js"></script>
 <script src="data/replay_data.js"></script>
 <style>
   :root {
@@ -31,7 +34,10 @@
     overflow: hidden; touch-action: none;
   }
   #map { position: absolute; inset: 0; background: var(--bg); z-index: 1; }
-  #radarCanvas { position: absolute; inset: 0; z-index: 400; pointer-events: none; }
+  #radarCanvas { position: absolute; inset: 0; z-index: 450; pointer-events: none; }
+  .osm-dark-tiles { filter: invert(100%) hue-rotate(180deg) brightness(86%) contrast(92%) saturate(75%); }
+  .basemap-row { display: flex; flex-wrap: wrap; gap: 5px; width: 100%; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border); }
+  .basemap-lbl { font-size: 10.5px; color: var(--muted); width: 100%; margin-bottom: 2px; font-weight: 600; }
 
   /* ===== TOP HUD (Desktop card / Mobile sleek AMOLED pill) ===== */
   .hud-top {
@@ -219,6 +225,12 @@
     <span class="chip active" id="togPaths">Güzergahlar</span>
     <span class="chip" id="togLabels">Hat No</span>
     <span class="chip" id="togStops">625 Durak</span>
+    <div class="basemap-row">
+      <div class="basemap-lbl">Altlık Harita</div>
+      <span class="chip active" data-bm="dark_vector">Koyu Vektör</span>
+      <span class="chip" data-bm="osm_dark">Koyu Sokak</span>
+      <span class="chip" data-bm="satellite">Uydu</span>
+    </div>
   </div>
 </div>
 
@@ -280,11 +292,50 @@
     zoomControl: false,
     preferCanvas: true
   });
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-    attribution: "&copy; OSM &copy; CARTO",
-    subdomains: "abcd",
-    maxZoom: 19
-  }).addTo(map);
+
+  // 3 API-key-free basemap options: OpenFreeMap Dark (default), OSM CSS Dark, Esri Satellite
+  let activeBasemap = null;
+  function createBasemap(key) {
+    if (key === "dark_vector" && typeof L.maplibreGL === "function") {
+      try {
+        return L.maplibreGL({
+          style: "https://tiles.openfreemap.org/styles/dark",
+          attribution: "&copy; OpenFreeMap &copy; OpenMapTiles &copy; OSM"
+        });
+      } catch (e) {
+        key = "osm_dark";
+      }
+    }
+    if (key === "satellite") {
+      return L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        { attribution: "&copy; Esri World Imagery", maxZoom: 19 }
+      );
+    }
+    return L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap",
+      className: "osm-dark-tiles",
+      maxZoom: 19
+    });
+  }
+
+  function setBasemap(key) {
+    if (activeBasemap) {
+      try { map.removeLayer(activeBasemap); } catch (_) {}
+      activeBasemap = null;
+    }
+    activeBasemap = createBasemap(key);
+    activeBasemap.addTo(map);
+    document.querySelectorAll("[data-bm]").forEach((el) => {
+      el.classList.toggle("active", el.dataset.bm === key);
+    });
+  }
+
+  setBasemap("dark_vector");
+  document.querySelectorAll("[data-bm]").forEach((el) => {
+    el.addEventListener("click", () => setBasemap(el.dataset.bm));
+  });
+
   L.control.zoom({ position: "bottomleft" }).addTo(map);
 
   const canvas = document.getElementById("radarCanvas");
