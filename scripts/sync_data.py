@@ -87,6 +87,10 @@ HISTORY_SCHEMA = {
         "sc": "nearest_stop_code (string or null)",
         "m": "nearest_stop_distance_m (int or null)",
         "f": "gps_fresh (1=new GPS tick, 0=same son_ts as previous)",
+        "st": "server status (YAKLASIYOR/GECTI/TERMINAL_BEKLIYOR/MOLA_BEKLIYOR/HAT_DISI_PARK)",
+        "nd": "server nearest stop name (en_yakin_durak)",
+        "eta": "server eta_dakika (int or null)",
+        "vis": "server gosterilir (1=true, 0=false)",
     },
 }
 
@@ -1084,26 +1088,14 @@ def load_prev_buses(out_dir: Path) -> dict[tuple[str, str], dict[str, Any]]:
     return prev
 
 
-def fetch_live_route(
-    customer_id: int,
+def _build_route_result_from_list(
     code: str,
     sk_id: int,
     route_name: str,
     stops: list[dict[str, Any]],
     prev_snapshot: dict[str, dict[str, Any]],
+    data: dict[str, Any],
 ) -> dict[str, Any]:
-    url = build_url(
-        customer_id,
-        {
-            "islem": "hat_otobusleri",
-            "sk_id": sk_id,
-            "customer_id": customer_id,
-        },
-    )
-    data = fetch_json(url)
-    if data.get("error"):
-        raise RuntimeError(str(data.get("mesaj") or "API returned error=true"))
-
     buses: list[dict[str, Any]] = []
     history_items: list[dict[str, Any]] = []
 
@@ -1127,6 +1119,14 @@ def fetch_live_route(
         aktif_durak_sira = str(b.get("aktif_durak_sira") or "").strip()
         aktif_durak_son_giris_ts = str(b.get("aktif_durak_son_giris_ts") or "").strip()
 
+        status = str(b.get("durum") or "").strip() or None
+        srv_nearest = str(b.get("en_yakin_durak") or "").strip() or None
+        srv_sira = b.get("sira")
+        srv_dist = b.get("mesafe")
+        eta_min = b.get("eta_dakika")
+        eta_text = str(b.get("eta") or "").strip() or None
+        visible = b.get("gosterilir")
+
         bus_entry: dict[str, Any] = {
             "id": bus_id,
             "plate": plate,
@@ -1140,34 +1140,57 @@ def fetch_live_route(
             "gps_fresh": gps_fresh,
             "aktif_durak_sira": aktif_durak_sira,
             "aktif_durak_son_giris_ts": aktif_durak_son_giris_ts,
-            "nearest_stop_name": nearest["nearest_stop_name"] if nearest else None,
+            "nearest_stop_name": nearest["nearest_stop_name"] if nearest else srv_nearest,
             "nearest_stop_code": nearest["nearest_stop_code"] if nearest else None,
-            "nearest_stop_sira": nearest["nearest_stop_sira"] if nearest else None,
+            "nearest_stop_sira": (
+                nearest["nearest_stop_sira"] if nearest else srv_sira
+            ),
             "nearest_stop_distance_m": (
-                nearest["nearest_stop_distance_m"] if nearest else None
+                nearest["nearest_stop_distance_m"] if nearest else srv_dist
             ),
         }
+        if status is not None:
+            bus_entry["status"] = status
+        if srv_nearest is not None:
+            bus_entry["server_nearest_stop"] = srv_nearest
+        if srv_sira is not None:
+            bus_entry["server_sira"] = srv_sira
+        if srv_dist is not None:
+            bus_entry["server_dist_m"] = srv_dist
+        if eta_min is not None:
+            bus_entry["eta_min"] = eta_min
+        if eta_text is not None:
+            bus_entry["eta_text"] = eta_text
+        if visible is not None:
+            bus_entry["visible"] = bool(visible)
         buses.append(bus_entry)
 
-        history_items.append(
-            {
-                "i": bus_id,
-                "p": plate,
-                "c": bus_entry["corner_no"],
-                "d": driver,
-                "la": bus_entry["lat"],
-                "ln": bus_entry["lng"],
-                "t": last_ts,
-                "as": aktif_durak_sira,
-                "ag": aktif_durak_son_giris_ts,
-                "v": speed_kmh,
-                "h": heading_deg,
-                "s": bus_entry["nearest_stop_sira"],
-                "sc": bus_entry["nearest_stop_code"],
-                "m": bus_entry["nearest_stop_distance_m"],
-                "f": 1 if gps_fresh else 0,
-            }
-        )
+        hist_item: dict[str, Any] = {
+            "i": bus_id,
+            "p": plate,
+            "c": bus_entry["corner_no"],
+            "d": driver,
+            "la": bus_entry["lat"],
+            "ln": bus_entry["lng"],
+            "t": last_ts,
+            "as": aktif_durak_sira,
+            "ag": aktif_durak_son_giris_ts,
+            "v": speed_kmh,
+            "h": heading_deg,
+            "s": bus_entry["nearest_stop_sira"],
+            "sc": bus_entry["nearest_stop_code"],
+            "m": bus_entry["nearest_stop_distance_m"],
+            "f": 1 if gps_fresh else 0,
+        }
+        if status is not None:
+            hist_item["st"] = status
+        if srv_nearest is not None:
+            hist_item["nd"] = srv_nearest
+        if eta_min is not None:
+            hist_item["eta"] = eta_min
+        if visible is not None:
+            hist_item["vis"] = 1 if visible else 0
+        history_items.append(hist_item)
 
     cache_age = data.get("cache_age_seconds")
     stale_filtered = data.get("filtered_stale_bus_count")
@@ -1187,6 +1210,77 @@ def fetch_live_route(
         "_history": history_items,
         "_meta": [cache_age, stale_filtered],
     }
+
+
+def fetch_live_batch(
+    customer_id: int,
+    tasks: list[tuple[str, int, str, list[dict[str, Any]], dict[str, dict[str, Any]]]],
+) -> dict[str, dict[str, Any]]:
+    """Fetch all scheduled routes in a single POST canli_otobusler_toplu call."""
+    items = []
+    task_map: dict[str, tuple[str, int, str, list[dict[str, Any]], dict[str, dict[str, Any]]]] = {}
+    for code, sk_id, route_name, stops, prev_snapshot in tasks:
+        st0 = stops[0] if stops else {}
+        items.append(
+            {
+                "anahtar": str(code),
+                "hat_no": str(code),
+                "sk_id": int(sk_id),
+                "durak_adi": str(st0.get("name") or ""),
+                "stop_code": str(st0.get("stop_code") or ""),
+                "target_sira": safe_int(st0.get("target_sira"), 0),
+                "target_lat": safe_float(st0.get("lat")) or 37.7648,
+                "target_lng": safe_float(st0.get("lng")) or 30.5566,
+            }
+        )
+        task_map[str(code)] = (code, sk_id, route_name, stops, prev_snapshot)
+
+    url = build_url(
+        customer_id,
+        {"islem": "canli_otobusler_toplu", "customer_id": customer_id},
+    )
+    body = json.dumps({"istekler": items}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    resp = fetch_json(url, data=body, content_type="application/json; charset=utf-8", timeout=20.0)
+    if resp.get("error"):
+        raise RuntimeError(str(resp.get("mesaj") or "Batch API returned error=true"))
+
+    results_list = resp.get("sonuclar") or resp.get("results") or []
+    out: dict[str, dict[str, Any]] = {}
+    for entry in results_list:
+        if not isinstance(entry, dict) or entry.get("error"):
+            continue
+        key = str(entry.get("anahtar") or entry.get("hat_no") or "").strip()
+        if key not in task_map:
+            continue
+        code, sk_id, route_name, stops, prev_snapshot = task_map[key]
+        out[code] = _build_route_result_from_list(
+            code, sk_id, route_name, stops, prev_snapshot, entry
+        )
+    return out
+
+
+def fetch_live_route(
+    customer_id: int,
+    code: str,
+    sk_id: int,
+    route_name: str,
+    stops: list[dict[str, Any]],
+    prev_snapshot: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    url = build_url(
+        customer_id,
+        {
+            "islem": "hat_otobusleri",
+            "sk_id": sk_id,
+            "customer_id": customer_id,
+        },
+    )
+    data = fetch_json(url)
+    if data.get("error"):
+        raise RuntimeError(str(data.get("mesaj") or "API returned error=true"))
+    return _build_route_result_from_list(
+        code, sk_id, route_name, stops, prev_snapshot, data
+    )
 
 
 def sync_live_once(
@@ -1281,7 +1375,45 @@ def sync_live_once(
     total_buses = 0
     active_routes = 0
 
+    def _accept_route_result(code: str, res: dict[str, Any]) -> None:
+        nonlocal ok_count, total_buses, active_routes
+        hist_items = res.pop("_history", [])
+        meta_pair = res.pop("_meta", [None, None])
+        routes_out[code] = res
+        ok_count += 1
+        total_buses += res["bus_count"]
+        if res["bus_count"] > 0:
+            active_routes += 1
+            history_routes[code] = hist_items
+            route_meta[code] = meta_pair
+        for bus_entry in res["buses"]:
+            plate = bus_entry["plate"]
+            if not plate:
+                continue
+            prev_bus = prev_buses.get((code, plate))
+            prev_ts = parse_tr_ts(prev_bus.get("last_ts")) if prev_bus else None
+            curr_ts = parse_tr_ts(bus_entry.get("last_ts"))
+            if (
+                prev_bus is None
+                or prev_ts is None
+                or (curr_ts is not None and curr_ts > prev_ts)
+            ):
+                prev_buses[(code, plate)] = bus_entry
+
+    batch_ok = 0
+    fallback_tasks = tasks
     if tasks:
+        try:
+            batch_results = fetch_live_batch(customer_id, tasks)
+            for code, res in batch_results.items():
+                _accept_route_result(code, res)
+                batch_ok += 1
+            fallback_tasks = [t for t in tasks if t[0] not in batch_results]
+        except Exception as exc:  # noqa: BLE001
+            print(f"[live] WARN batch canli_otobusler_toplu failed ({exc}); falling back to hat_otobusleri", file=sys.stderr)
+            fallback_tasks = tasks
+
+    if fallback_tasks:
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             futures = {
                 executor.submit(fetch_live_route, customer_id, code, sk_id, rname, stops, ps): (
@@ -1289,34 +1421,12 @@ def sync_live_once(
                     sk_id,
                     rname,
                 )
-                for code, sk_id, rname, stops, ps in tasks
+                for code, sk_id, rname, stops, ps in fallback_tasks
             }
             for fut in as_completed(futures):
                 code, sk_id, rname = futures[fut]
                 try:
-                    res = fut.result()
-                    hist_items = res.pop("_history", [])
-                    meta_pair = res.pop("_meta", [None, None])
-                    routes_out[code] = res
-                    ok_count += 1
-                    total_buses += res["bus_count"]
-                    if res["bus_count"] > 0:
-                        active_routes += 1
-                        history_routes[code] = hist_items
-                        route_meta[code] = meta_pair
-                    for bus_entry in res["buses"]:
-                        plate = bus_entry["plate"]
-                        if not plate:
-                            continue
-                        prev_bus = prev_buses.get((code, plate))
-                        prev_ts = parse_tr_ts(prev_bus.get("last_ts")) if prev_bus else None
-                        curr_ts = parse_tr_ts(bus_entry.get("last_ts"))
-                        if (
-                            prev_bus is None
-                            or prev_ts is None
-                            or (curr_ts is not None and curr_ts > prev_ts)
-                        ):
-                            prev_buses[(code, plate)] = bus_entry
+                    _accept_route_result(code, fut.result())
                 except Exception as exc:  # noqa: BLE001
                     routes_out[code] = {
                         "route_no": code,
@@ -1368,7 +1478,7 @@ def sync_live_once(
         )
 
     print(
-        f"[live] polled={len(tasks)} ok={ok_count} skipped={skipped_count} "
+        f"[live] polled={len(tasks)} ok={ok_count} (batch={batch_ok}, fallback={len(fallback_tasks)}) skipped={skipped_count} "
         f"active_routes={active_routes} total_buses={total_buses} "
         f"wrote={out_file} ({out_file.stat().st_size} bytes)"
     )
