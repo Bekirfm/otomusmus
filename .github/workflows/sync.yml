@@ -3,7 +3,7 @@ name: Sync Isparta Bus Data
 on:
   schedule:
     - cron: '0 0 * * *'       # 03:00 TR — statik tarife, durak & duyurular
-    - cron: '*/10 3-19 * * *' # 06:00-22:50 TR — her 10 dk'da 10x60sn = dakikada 1 canlı kayıt
+    - cron: '*/20 3-20 * * *' # 06:00-23:40 TR — her 20 dk'da 25x60sn örtüşen sürekli canlı kayıt
   workflow_dispatch:
     inputs:
       mode:
@@ -31,7 +31,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -55,7 +55,7 @@ jobs:
               SAMPLES="1"
             else
               MODE="live"
-              SAMPLES="10"
+              SAMPLES="25"
             fi
           else
             MODE="${{ inputs.mode || 'both' }}"
