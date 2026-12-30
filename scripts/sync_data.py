@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
 import json
@@ -33,6 +34,15 @@ ISPARTA_BBOX = (30.475, 37.740, 30.600, 37.860)  # (west, south, east, north)
 HERE_FLOW_URL = "https://data.traffic.hereapi.com/v7/flow"
 HERE_INCIDENTS_URL = "https://data.traffic.hereapi.com/v7/incidents"
 TOMTOM_INCIDENTS_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
+TOMTOM_ORBIS_FLOW_TILE_URL = "https://api.tomtom.com/maps/orbis/traffic/tile/flow/14/{x}/{y}.pbf"
+TOMTOM_Z14_TILES: list[tuple[int, int]] = [
+    (9579, 6332), (9579, 6333),
+    (9580, 6329), (9580, 6330), (9580, 6331), (9580, 6332), (9580, 6333),
+    (9581, 6328), (9581, 6329), (9581, 6330), (9581, 6331), (9581, 6332), (9581, 6333), (9581, 6334),
+    (9582, 6329), (9582, 6330), (9582, 6331), (9582, 6332), (9582, 6333), (9582, 6334),
+    (9583, 6329), (9583, 6330), (9583, 6331), (9583, 6332), (9583, 6333), (9583, 6334),
+    (9584, 6330), (9584, 6331), (9584, 6332), (9584, 6333), (9584, 6334),
+]
 TOMTOM_FLOW_URL = "https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/12/json"
 TOMTOM_CORRIDOR_POINTS: list[tuple[str, str, float, float]] = [
     ("belediye_ishani", "Belediye İşhanı / Kaymakkapı", 37.76319, 30.55414),
@@ -845,11 +855,29 @@ def _fetch_tomtom_flow_point(
     }
 
 
+def _fetch_tomtom_orbis_tile(api_key: str, x: int, y: int) -> tuple[str, bytes, int]:
+    params = urllib.parse.urlencode({"apiVersion": "1", "key": api_key})
+    url = f"{TOMTOM_ORBIS_FLOW_TILE_URL.format(x=x, y=y)}?{params}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept-Encoding": "gzip",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+    dec = gzip.decompress(raw) if (enc == "gzip" or raw[:2] == b"\x1f\x8b") else raw
+    return (f"{x}_{y}", dec, len(raw))
+
+
 def sync_tomtom_traffic(
     history_dir: Path,
     api_key: str,
     min_interval_sec: int = 600,
     daily_cap: int = 2300,
+    tile_daily_cap: int = 45000,
     source_tag: str = "",
 ) -> bool:
     if not api_key:
@@ -869,13 +897,22 @@ def sync_tomtom_traffic(
             return False
 
         day_calls = safe_int(state.get("tomtom_day_calls"), 0)
+        day_tile_calls = safe_int(state.get("tomtom_day_tile_calls"), 0)
         if state.get("tomtom_day") != tr_date:
             day_calls = 0
+            day_tile_calls = 0
 
-        needed = 1 + len(TOMTOM_CORRIDOR_POINTS)
-        if day_calls + needed > daily_cap:
+        needed_non_tile = 1
+        needed_tiles = len(TOMTOM_Z14_TILES)
+        if day_calls + needed_non_tile > daily_cap:
             print(
-                f"[traffic:tomtom] WARN: daily cap reached ({day_calls}/{daily_cap})",
+                f"[traffic:tomtom] WARN: daily non-tile cap reached ({day_calls}/{daily_cap})",
+                file=sys.stderr,
+            )
+            return False
+        if day_tile_calls + needed_tiles > tile_daily_cap:
+            print(
+                f"[traffic:tomtom] WARN: daily tile cap reached ({day_tile_calls}/{tile_daily_cap})",
                 file=sys.stderr,
             )
             return False
@@ -895,62 +932,68 @@ def sync_tomtom_traffic(
                 ),
             }
         )
-        calls_made = 0
+        non_tile_made = 0
+        tile_made = 0
         incidents: list[dict[str, Any]] = []
         try:
             inc_raw = fetch_json(
                 f"{TOMTOM_INCIDENTS_URL}?{inc_params}", timeout=20, retries=1
             )
-            calls_made += 1
+            non_tile_made += 1
             incidents = inc_raw.get("incidents") or []
         except Exception as exc:  # noqa: BLE001
-            calls_made += 1
+            non_tile_made += 1
             print(
                 f"[traffic:tomtom] WARN incidents: {redact_url(str(exc))}", file=sys.stderr
             )
 
-        points_out: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=4) as executor:
+        tiles_pbf_b64: dict[str, str] = {}
+        wire_bytes = 0
+        with ThreadPoolExecutor(max_workers=8) as executor:
             futures = {
-                executor.submit(_fetch_tomtom_flow_point, api_key, pid, pname, lat, lng): pid
-                for pid, pname, lat, lng in TOMTOM_CORRIDOR_POINTS
+                executor.submit(_fetch_tomtom_orbis_tile, api_key, tx, ty): (tx, ty)
+                for tx, ty in TOMTOM_Z14_TILES
             }
             for fut in as_completed(futures):
-                pid = futures[fut]
-                calls_made += 1
+                tx, ty = futures[fut]
+                tile_made += 1
                 try:
-                    points_out.append(fut.result())
+                    tkey, pbf_bytes, wlen = fut.result()
+                    tiles_pbf_b64[tkey] = base64.b64encode(pbf_bytes).decode("ascii")
+                    wire_bytes += wlen
                 except Exception as exc:  # noqa: BLE001
                     print(
-                        f"[traffic:tomtom] WARN point={pid}: {redact_url(str(exc))}",
+                        f"[traffic:tomtom] WARN tile={tx}_{ty}: {redact_url(str(exc))}",
                         file=sys.stderr,
                     )
 
-        order_map = {pid: idx for idx, (pid, _, _, _) in enumerate(TOMTOM_CORRIDOR_POINTS)}
-        points_out.sort(key=lambda item: order_map.get(item["id"], 999))
-
         payload = {
-            "source": "tomtom_v4_v5",
+            "source": "tomtom_orbis_v1",
             "ts_utc": updated_utc,
             "ts_tr": updated_tr,
+            "z": 14,
             "bbox": list(ISPARTA_BBOX),
-            "flow_count": len(points_out),
+            "tile_count": len(tiles_pbf_b64),
             "incident_count": len(incidents),
-            "flow": points_out,
+            "wire_bytes": wire_bytes,
             "incidents": incidents,
+            "tiles_pbf_b64": tiles_pbf_b64,
         }
         out_path = history_dir / "traffic" / "tomtom" / tr_date / f"{hh_mm}{tag_suffix}.json.gz"
         write_json_gz_atomic(out_path, payload)
 
         state["tomtom_last_epoch"] = round(now_epoch, 1)
         state["tomtom_day"] = tr_date
-        state["tomtom_day_calls"] = day_calls + calls_made
+        state["tomtom_day_calls"] = day_calls + non_tile_made
+        state["tomtom_day_tile_calls"] = day_tile_calls + tile_made
         _save_traffic_state(state_path, state)
 
         print(
             f"[traffic:tomtom] wrote {out_path} "
-            f"(flow={len(points_out)}, incidents={len(incidents)}, "
-            f"day_calls={state['tomtom_day_calls']}/{daily_cap})"
+            f"(tiles={len(tiles_pbf_b64)}/{needed_tiles}, incidents={len(incidents)}, "
+            f"wire={wire_bytes/1024:.1f}KB, "
+            f"day_calls={state['tomtom_day_calls']}/{daily_cap}, "
+            f"tile_calls={state['tomtom_day_tile_calls']}/{tile_daily_cap})"
         )
         return True
     except Exception as exc:  # noqa: BLE001
