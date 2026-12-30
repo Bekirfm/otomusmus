@@ -15,7 +15,7 @@
 <script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.22/leaflet-maplibre-gl.js"></script>
 <script src="data/replay_data.js"></script>
 <script src="data/replay_smooth.js"></script>
-<script src="data/replay_traffic.js"></script>
+<script src="data/replay_traffic.js?v=2"></script>
 <style>
   :root {
     --bg: #070b14;
@@ -563,16 +563,32 @@
     };
   }
 
-  // Traffic frame lookup & styling
+  // Traffic rolling carry-forward state & styling
   const TRAFFIC_STYLE = {
-    1: { color: "#10b981", alpha: 0.40, wMob: 2.0, wDesk: 2.2, label: "Akıcı" },
-    2: { color: "#f59e0b", alpha: 0.80, wMob: 2.8, wDesk: 3.2, label: "Orta" },
-    3: { color: "#ef4444", alpha: 0.90, wMob: 3.5, wDesk: 4.0, label: "Yoğun" },
-    4: { color: "#be123c", alpha: 0.96, wMob: 4.2, wDesk: 4.8, label: "Kilit" }
+    1: { color: "#22c55e", alpha: 0.65, wMob: 2.4, wDesk: 2.6, label: "Akıcı" },
+    2: { color: "#facc15", alpha: 0.90, wMob: 3.2, wDesk: 3.4, label: "Orta" },
+    3: { color: "#ef4444", alpha: 0.95, wMob: 3.8, wDesk: 4.2, label: "Yoğun" },
+    4: { color: "#dc2626", alpha: 1.00, wMob: 4.6, wDesk: 5.0, label: "Kilit" }
   };
 
-  function findTrafficFrame(absEpoch) {
-    if (!TRAFFIC || TRAFFIC.frames.length === 0) return null;
+  const trafficSegCount = (TRAFFIC && Array.isArray(TRAFFIC.segs)) ? TRAFFIC.segs.length : 0;
+  const trafficLevels = new Uint8Array(trafficSegCount);
+  const trafficScores = new Uint8Array(trafficSegCount);
+  let lastTrafficIdx = -2;
+
+  function applyTrafficFlat(arr) {
+    if (!arr) return;
+    for (let i = 0; i < arr.length; i += 3) {
+      const idx = arr[i];
+      if (idx >= 0 && idx < trafficSegCount) {
+        trafficLevels[idx] = arr[i + 1];
+        trafficScores[idx] = arr[i + 2];
+      }
+    }
+  }
+
+  function updateTrafficState(absEpoch) {
+    if (!TRAFFIC || TRAFFIC.frames.length === 0 || trafficSegCount === 0) return false;
     const frames = TRAFFIC.frames;
     let lo = 0, hi = frames.length - 1, idx = -1;
     while (lo <= hi) {
@@ -580,16 +596,16 @@
       if (frames[mid][0] <= absEpoch) { idx = mid; lo = mid + 1; }
       else hi = mid - 1;
     }
-    if (idx >= 0) {
-      const age = absEpoch - frames[idx][0];
-      if (age <= 5400) return { frame: frames[idx], ageSec: age };
+    if (idx !== lastTrafficIdx) {
+      trafficLevels.fill(0);
+      trafficScores.fill(0);
+      applyTrafficFlat(TRAFFIC.base);
+      for (let f = 0; f <= idx; f++) {
+        applyTrafficFlat(frames[f][1]);
+      }
+      lastTrafficIdx = idx;
     }
-    const nextIdx = idx + 1;
-    if (nextIdx >= 0 && nextIdx < frames.length) {
-      const ahead = frames[nextIdx][0] - absEpoch;
-      if (ahead <= 1800) return { frame: frames[nextIdx], ageSec: ahead };
-    }
-    return null;
+    return true;
   }
 
   function escapeHtml(s) {
@@ -674,76 +690,71 @@
 
     let congestedCount = 0;
     activeTrafficRendered = [];
-    if (showTraffic && TRAFFIC && TRAFFIC.frames.length > 0) {
-      const tf = findTrafficFrame(DATA.t0 + simSec);
-      if (tf) {
-        const vals = tf.frame[1];
-        const segs = TRAFFIC.segs;
-        const ageFade = tf.ageSec > 1800 ? Math.max(0.45, 1.0 - (tf.ageSec - 1800) / 7200) : 1.0;
-        const vw = window.innerWidth, vh = window.innerHeight, pad = 24;
-        const mob = isMobile();
-        const buckets = [[], [], [], [], []];
+    if (showTraffic && updateTrafficState(DATA.t0 + simSec)) {
+      const segs = TRAFFIC.segs;
+      const vw = window.innerWidth, vh = window.innerHeight, pad = 24;
+      const mob = isMobile();
+      const buckets = [[], [], [], [], []];
 
-        for (let i = 0; i < vals.length; i += 3) {
-          const segIdx = vals[i];
-          const lvl = vals[i + 1];
-          const sc = vals[i + 2];
-          if (lvl >= 3) congestedCount++;
-          const seg = segs[segIdx];
-          if (!seg) continue;
-          const coords = seg[1];
-          if (!coords || coords.length < 4) continue;
-          const m = coords.length;
-          const p0 = map.latLngToContainerPoint([coords[0], coords[1]]);
-          const pLast = map.latLngToContainerPoint([coords[m - 2], coords[m - 1]]);
-          let minX = p0.x < pLast.x ? p0.x : pLast.x;
-          let maxX = p0.x > pLast.x ? p0.x : pLast.x;
-          let minY = p0.y < pLast.y ? p0.y : pLast.y;
-          let maxY = p0.y > pLast.y ? p0.y : pLast.y;
-          if (maxX < -pad || minX > vw + pad || maxY < -pad || minY > vh + pad) {
-            if (m <= 4) continue;
-          }
-          const pts = new Array(m >> 1);
-          pts[0] = p0;
-          pts[pts.length - 1] = pLast;
-          let anyIn = (p0.x >= -pad && p0.x <= vw + pad && p0.y >= -pad && p0.y <= vh + pad)
-            || (pLast.x >= -pad && pLast.x <= vw + pad && pLast.y >= -pad && pLast.y <= vh + pad);
-          for (let k = 2; k < m - 2; k += 2) {
-            const pk = map.latLngToContainerPoint([coords[k], coords[k + 1]]);
-            pts[k >> 1] = pk;
-            if (!anyIn && pk.x >= -pad && pk.x <= vw + pad && pk.y >= -pad && pk.y <= vh + pad) anyIn = true;
-          }
-          if (!anyIn) continue;
-          if (lvl >= 1 && lvl <= 4) {
-            buckets[lvl].push(pts);
-            if (seg[0]) {
-              const midPt = pts[pts.length >> 1];
-              activeTrafficRendered.push({ x: midPt.x, y: midPt.y, name: seg[0], lvl, sc });
-            }
+      for (let segIdx = 0; segIdx < trafficSegCount; segIdx++) {
+        const lvl = trafficLevels[segIdx];
+        if (lvl === 0) continue;
+        const sc = trafficScores[segIdx];
+        if (lvl >= 3) congestedCount++;
+        const seg = segs[segIdx];
+        if (!seg) continue;
+        const coords = seg[1];
+        if (!coords || coords.length < 4) continue;
+        const m = coords.length;
+        const p0 = map.latLngToContainerPoint([coords[0], coords[1]]);
+        const pLast = map.latLngToContainerPoint([coords[m - 2], coords[m - 1]]);
+        let minX = p0.x < pLast.x ? p0.x : pLast.x;
+        let maxX = p0.x > pLast.x ? p0.x : pLast.x;
+        let minY = p0.y < pLast.y ? p0.y : pLast.y;
+        let maxY = p0.y > pLast.y ? p0.y : pLast.y;
+        if (maxX < -pad || minX > vw + pad || maxY < -pad || minY > vh + pad) {
+          if (m <= 4) continue;
+        }
+        const pts = new Array(m >> 1);
+        pts[0] = p0;
+        pts[pts.length - 1] = pLast;
+        let anyIn = (p0.x >= -pad && p0.x <= vw + pad && p0.y >= -pad && p0.y <= vh + pad)
+          || (pLast.x >= -pad && pLast.x <= vw + pad && pLast.y >= -pad && pLast.y <= vh + pad);
+        for (let k = 2; k < m - 2; k += 2) {
+          const pk = map.latLngToContainerPoint([coords[k], coords[k + 1]]);
+          pts[k >> 1] = pk;
+          if (!anyIn && pk.x >= -pad && pk.x <= vw + pad && pk.y >= -pad && pk.y <= vh + pad) anyIn = true;
+        }
+        if (!anyIn) continue;
+        if (lvl >= 1 && lvl <= 4) {
+          buckets[lvl].push(pts);
+          if (seg[0]) {
+            const midPt = pts[pts.length >> 1];
+            activeTrafficRendered.push({ x: midPt.x, y: midPt.y, name: seg[0], lvl, sc });
           }
         }
-
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        for (let lvl = 1; lvl <= 4; lvl++) {
-          const list = buckets[lvl];
-          if (list.length === 0) continue;
-          const st = TRAFFIC_STYLE[lvl];
-          ctx.strokeStyle = st.color;
-          ctx.globalAlpha = st.alpha * ageFade;
-          ctx.lineWidth = mob ? st.wMob : st.wDesk;
-          ctx.beginPath();
-          for (let j = 0; j < list.length; j++) {
-            const pts = list[j];
-            ctx.moveTo(pts[0].x, pts[0].y);
-            for (let k = 1; k < pts.length; k++) {
-              ctx.lineTo(pts[k].x, pts[k].y);
-            }
-          }
-          ctx.stroke();
-        }
-        ctx.globalAlpha = 1.0;
       }
+
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (let lvl = 1; lvl <= 4; lvl++) {
+        const list = buckets[lvl];
+        if (list.length === 0) continue;
+        const st = TRAFFIC_STYLE[lvl];
+        ctx.strokeStyle = st.color;
+        ctx.globalAlpha = st.alpha;
+        ctx.lineWidth = mob ? st.wMob : st.wDesk;
+        ctx.beginPath();
+        for (let j = 0; j < list.length; j++) {
+          const pts = list[j];
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let k = 1; k < pts.length; k++) {
+            ctx.lineTo(pts[k].x, pts[k].y);
+          }
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1.0;
     }
 
     if (showPaths) {
