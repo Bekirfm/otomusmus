@@ -33,7 +33,7 @@ OPEN_METEO_URL = (
 ISPARTA_BBOX = (30.475, 37.740, 30.600, 37.860)  # (west, south, east, north)
 HERE_FLOW_URL = "https://data.traffic.hereapi.com/v7/flow"
 HERE_INCIDENTS_URL = "https://data.traffic.hereapi.com/v7/incidents"
-TOMTOM_INCIDENTS_URL = "https://api.tomtom.com/traffic/services/5/incidentDetails"
+TOMTOM_INCIDENTS_URL = "https://api.tomtom.com/maps/orbis/traffic/incidentDetails"
 TOMTOM_ORBIS_FLOW_TILE_URL = "https://api.tomtom.com/maps/orbis/traffic/tile/flow/14/{x}/{y}.pbf"
 TOMTOM_Z14_TILES: list[tuple[int, int]] = [
     (9579, 6332), (9579, 6333),
@@ -924,6 +924,7 @@ def sync_tomtom_traffic(
                 "bbox": f"{w},{s},{e},{n}",
                 "language": "tr-TR",
                 "timeValidityFilter": "present",
+                "apiVersion": "1",
                 "fields": (
                     "{incidents{type,geometry{type,coordinates},"
                     "properties{id,iconCategory,magnitudeOfDelay,"
