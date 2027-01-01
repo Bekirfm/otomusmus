@@ -220,6 +220,16 @@ def build_route_geometries(static_data: dict, code_to_canon: dict[str, str]) -> 
         pxy = pxy[keep]
         if len(pxy) < 2:
             continue
+        if len(pxy) >= 10 and math.hypot(float(pxy[0, 0] - pxy[-1, 0]), float(pxy[0, 1] - pxy[-1, 1])) <= 450.0:
+            s0x, s0y = to_xy(float(stops[0]["lat"]), float(stops[0]["lng"]))
+            s1x, s1y = to_xy(float(stops[1]["lat"]), float(stops[1]["lng"]))
+            dists0 = np.hypot(pxy[:, 0] - s0x, pxy[:, 1] - s0y)
+            k0 = int(np.argmin(dists0))
+            k1 = int(np.argmin(np.hypot(pxy[:, 0] - s1x, pxy[:, 1] - s1y)))
+            n_loop = len(pxy) - 1
+            fwd_after_k0 = (k1 - k0) % n_loop
+            if 0 < k0 < n_loop and float(dists0[k0]) <= 60.0 and float(dists0[k0]) + 35.0 < float(dists0[0]) and fwd_after_k0 < k1:
+                pxy = np.vstack([pxy[k0:-1], pxy[: k0 + 1]])
         seg_vecs = pxy[1:] - pxy[:-1]
         seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
         cum_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
@@ -480,7 +490,7 @@ def collect_link_samples(route_models: dict[str, dict]) -> tuple[int, list[tuple
         for seg in segs:
             t_arr = np.array([p[0] for p in seg], dtype=np.float64)
             s_arr = np.array([p[1] for p in seg], dtype=np.float64)
-            after_orig = np.where(s_arr > float(stop_s[0]) + 50.0)[0]
+            after_orig = np.where(s_arr > float(stop_s[0]) + 65.0)[0]
             if len(after_orig) == 0:
                 continue
             start_k = max(0, int(after_orig[0]) - 1)
@@ -516,7 +526,9 @@ def collect_link_samples(route_models: dict[str, dict]) -> tuple[int, list[tuple
                     dt_link = float(t_cross[li + 1] - t_cross[li])
                     L_link = rm["links"][li]["length_m"]
                     v_mps = L_link / max(dt_link, 1e-3)
-                    if 0.6 <= v_mps <= 26.0 and 6.0 <= dt_link <= 600.0:
+                    min_v = 3.33 if li == 0 else 0.6
+                    max_dt = 300.0 if li == 0 else 600.0
+                    if min_v <= v_mps <= 26.0 and 6.0 <= dt_link <= max_dt:
                         dt_mid = datetime.fromtimestamp(0.5 * (t_cross[li] + t_cross[li + 1]), tz=TR_TZ)
                         h_mid = dt_mid.hour + dt_mid.minute / 60.0
                         is_hol = 1 if (dt_mid.strftime("%Y-%m-%d") in HOLIDAY_DATES or dt_mid.weekday() >= 5) else 0
