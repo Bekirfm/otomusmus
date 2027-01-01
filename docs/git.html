@@ -264,19 +264,37 @@
 <script>
 (() => {
   const PLACES = [
-    { name: 'Çarşı', la: 37.7640, ln: 30.5555 },
-    { name: 'SDÜ Doğu', la: 37.8295, ln: 30.5365 },
-    { name: 'SDÜ Batı', la: 37.8260, ln: 30.5280 },
-    { name: 'ISUBÜ 100. Yıl', la: 37.7590, ln: 30.5485 },
-    { name: 'Şehir Hastanesi', la: 37.7758, ln: 30.5612 },
-    { name: 'Otogar', la: 37.8080, ln: 30.5360 },
-    { name: 'Iyaş', la: 37.7831, ln: 30.5466 },
-    { name: 'Iyaş Meydan', la: 37.7651, ln: 30.5513 },
-    { name: 'KYK Kız', la: 37.8400, ln: 30.5380 },
-    { name: 'KYK Erkek', la: 37.8020, ln: 30.5330 },
-    { name: 'Akkent', la: 37.8105, ln: 30.5685 },
-    { name: 'Halıkent', la: 37.7440, ln: 30.5670 }
+    { name: 'Çarşı (Belediye / Kaymakkapı)', la: 37.76400, ln: 30.55540, cat: 'Merkez' },
+    { name: 'Tuhafiyeciler Sitesi', la: 37.76309, ln: 30.55461, cat: 'Merkez' },
+    { name: 'Iyaş Meydan AVM', la: 37.76514, ln: 30.55123, cat: 'AVM' },
+    { name: 'Iyaş Park AVM / Bulvar', la: 37.78313, ln: 30.54659, cat: 'AVM' },
+    { name: 'Şehir Hastanesi', la: 37.77482, ln: 30.56032, cat: 'Sağlık' },
+    { name: 'SDÜ Doğu Kampüs', la: 37.82876, ln: 30.53647, cat: 'Üniversite' },
+    { name: 'SDÜ Batı Kampüs', la: 37.82922, ln: 30.52935, cat: 'Üniversite' },
+    { name: 'SDÜ Tıp / Araştırma Hast.', la: 37.82973, ln: 30.53919, cat: 'Üniversite' },
+    { name: 'ISUBÜ Orman Fak.', la: 37.83151, ln: 30.53712, cat: 'Üniversite' },
+    { name: 'Erkek KYK / Müze', la: 37.78227, ln: 30.56274, cat: 'Yurt' },
+    { name: 'Yeni Otogar (Terminal)', la: 37.80880, ln: 30.53576, cat: 'Ulaşım' },
+    { name: 'Tren Garı (İstasyon)', la: 37.77102, ln: 30.56211, cat: 'Ulaşım' },
+    { name: 'Köy Garajı', la: 37.76419, ln: 30.57241, cat: 'Ulaşım' },
+    { name: 'Meddem Hastanesi', la: 37.80010, ln: 30.53898, cat: 'Sağlık' },
+    { name: 'Eski Gülkent / Doğumevi', la: 37.77352, ln: 30.55578, cat: 'Sağlık' },
+    { name: 'Adliye / Emniyet', la: 37.78709, ln: 30.54219, cat: 'Kamu' },
+    { name: 'Stadyum', la: 37.76778, ln: 30.55944, cat: 'Spor/Park' },
+    { name: 'Gökçay Mesireliği', la: 37.75535, ln: 30.55029, cat: 'Spor/Park' },
+    { name: 'Ayazmana Mesireliği', la: 37.74755, ln: 30.58330, cat: 'Spor/Park' },
+    { name: 'Cuma Pazarı', la: 37.77814, ln: 30.53932, cat: 'Pazar' },
+    { name: 'Fatih Mahallesi', la: 37.78731, ln: 30.53946, cat: 'Mahalle' },
+    { name: 'Modernevler', la: 37.79031, ln: 30.54841, cat: 'Mahalle' },
+    { name: 'Çünür', la: 37.81986, ln: 30.53219, cat: 'Mahalle' },
+    { name: 'Halıkent', la: 37.75529, ln: 30.57320, cat: 'Mahalle' },
+    { name: 'Akkent', la: 37.80406, ln: 30.58366, cat: 'Mahalle' },
+    { name: '1002 TOKİ', la: 37.84657, ln: 30.53028, cat: 'Mahalle' },
+    { name: 'Hızırbey / Gülistan', la: 37.76527, ln: 30.53644, cat: 'Mahalle' },
+    { name: 'Bahçelievler / Yedişehitler', la: 37.77275, ln: 30.54390, cat: 'Mahalle' }
   ];
+  let showAllFromPlaces = false;
+  let showAllToPlaces = false;
 
   const LAT0 = 37.7648, LNG0 = 30.5566;
   const M_PER_LAT = 111320;
@@ -288,8 +306,8 @@
   let MODEL = null;
   let LIVE = null;
   let liveAgeMin = 9999;
-  let origin = { name: 'Çarşı', la: 37.7640, ln: 30.5555 };
-  let dest = { name: 'ISUBÜ 100. Yıl', la: 37.7590, ln: 30.5485 };
+  let origin = { name: 'Çarşı (Belediye / Kaymakkapı)', la: 37.76400, ln: 30.55540 };
+  let dest = { name: 'Şehir Hastanesi', la: 37.77482, ln: 30.56032 };
   let leaveOffsetMin = 0;
   let walkKmh = 5.0;
   let eveningMode = false;
@@ -436,39 +454,57 @@
   function renderChips() {
     const f = $('fromChips'), t = $('toChips');
     f.innerHTML = ''; t.innerHTML = '';
-    for (const p of PLACES) {
+    const fList = showAllFromPlaces ? PLACES : PLACES.slice(0, 10);
+    const tList = showAllToPlaces ? PLACES : PLACES.slice(0, 10);
+    for (const p of fList) {
       const c1 = document.createElement('button');
       c1.className = 'chip'; c1.textContent = p.name; c1.dataset.name = p.name;
       c1.onclick = () => { origin = { ...p }; $('fromInput').value = p.name; syncBadges(); computeAndRender(); };
       f.appendChild(c1);
+    }
+    const fMore = document.createElement('button');
+    fMore.className = 'chip';
+    fMore.textContent = showAllFromPlaces ? '▴ Daralt' : `⭐ Tüm Yerler (${PLACES.length})`;
+    fMore.onclick = () => { showAllFromPlaces = !showAllFromPlaces; renderChips(); };
+    f.appendChild(fMore);
 
+    for (const p of tList) {
       const c2 = document.createElement('button');
       c2.className = 'chip'; c2.textContent = p.name; c2.dataset.name = p.name;
       c2.onclick = () => { dest = { ...p }; $('toInput').value = p.name; syncBadges(); computeAndRender(); };
       t.appendChild(c2);
     }
+    const tMore = document.createElement('button');
+    tMore.className = 'chip';
+    tMore.textContent = showAllToPlaces ? '▴ Daralt' : `⭐ Tüm Yerler (${PLACES.length})`;
+    tMore.onclick = () => { showAllToPlaces = !showAllToPlaces; renderChips(); };
+    t.appendChild(tMore);
     syncBadges();
   }
 
   function bindSearch(inputId, boxId, isFrom) {
     const inp = $(inputId), box = $(boxId);
-    inp.addEventListener('input', () => {
+    const renderMatches = () => {
       const q = inp.value.trim().toLocaleUpperCase('tr-TR');
-      if (!q || !MODEL) { box.style.display = 'none'; return; }
       const matches = [];
       for (const p of PLACES) {
-        if (p.name.toLocaleUpperCase('tr-TR').includes(q)) matches.push({ name: p.name, la: p.la, ln: p.ln, tag: 'Yer' });
+        if (!q || p.name.toLocaleUpperCase('tr-TR').includes(q) || (p.cat || '').toLocaleUpperCase('tr-TR').includes(q)) {
+          matches.push({ name: p.name, la: p.la, ln: p.ln, tag: '⭐ ' + (p.cat || 'Yer') });
+        }
       }
-      for (const s of MODEL.stops) {
-        if (s.n.toLocaleUpperCase('tr-TR').includes(q)) matches.push({ name: s.n, la: s.la, ln: s.ln, tag: s.r.slice(0, 4).join(',') });
-        if (matches.length >= 12) break;
+      if (q && MODEL && MODEL.stops) {
+        for (const s of MODEL.stops) {
+          if (s.n.toLocaleUpperCase('tr-TR').includes(q)) matches.push({ name: s.n, la: s.la, ln: s.ln, tag: s.r.slice(0, 4).join(',') });
+          if (matches.length >= 28) break;
+        }
       }
-      if (!matches.length) { box.style.display = 'none'; return; }
-      box.innerHTML = matches.map((m, i) => `<div data-i="${i}"><strong>${escapeHtml(m.name)}</strong> <span style="color:var(--muted);font-size:11px;">${escapeHtml(m.tag)}</span></div>`).join('');
+      const shown = q ? matches.slice(0, 18) : matches;
+      if (!shown.length) { box.style.display = 'none'; return; }
+      box.innerHTML = shown.map((m, i) => `<div data-i="${i}"><strong>${escapeHtml(m.name)}</strong> <span style="color:var(--muted);font-size:11px;">${escapeHtml(m.tag)}</span></div>`).join('');
       box.style.display = 'block';
       box.querySelectorAll('div').forEach(el => {
         el.onclick = () => {
-          const sel = matches[+el.dataset.i];
+          const sel = shown[+el.dataset.i];
           if (isFrom) origin = { name: sel.name, la: sel.la, ln: sel.ln };
           else dest = { name: sel.name, la: sel.la, ln: sel.ln };
           inp.value = sel.name;
@@ -477,7 +513,9 @@
           computeAndRender();
         };
       });
-    });
+    };
+    inp.addEventListener('input', renderMatches);
+    inp.addEventListener('focus', renderMatches);
     document.addEventListener('click', (e) => {
       if (!box.contains(e.target) && e.target !== inp) box.style.display = 'none';
     });
@@ -899,27 +937,40 @@
     syncEv();
     $('btnEvening').onclick = () => { eveningMode = !eveningMode; syncEv(); computeAndRender(); };
 
-    $('btnGps').onclick = () => {
+    const requestGps = (silent = false) => {
       if (!navigator.geolocation) {
-        $('fromBadge').textContent = 'Bu tarayıcı konum desteklemiyor.';
+        if (!silent) $('fromBadge').textContent = 'Bu tarayıcı konum desteklemiyor.';
         return;
       }
-      $('btnGps').textContent = '⏳ Alınıyor...';
+      if (!silent) $('btnGps').textContent = '⏳ Alınıyor...';
       navigator.geolocation.getCurrentPosition(
         pos => {
-          origin = { name: 'Konumum', la: +pos.coords.latitude.toFixed(5), ln: +pos.coords.longitude.toFixed(5) };
-          $('fromInput').value = 'Konumum';
-          $('btnGps').textContent = '📍 Konumum Alındı';
-          syncBadges();
-          computeAndRender();
+          const la = +pos.coords.latitude.toFixed(5);
+          const ln = +pos.coords.longitude.toFixed(5);
+          if (la >= 37.65 && la <= 37.92 && ln >= 30.42 && ln <= 30.68) {
+            origin = { name: 'Konumum', la, ln };
+            $('fromInput').value = 'Konumum';
+            $('btnGps').textContent = '📍 Konumum Alındı';
+            syncBadges();
+            computeAndRender();
+          } else if (!silent) {
+            $('btnGps').textContent = '📍 Konumumu Al';
+            $('fromBadge').textContent = 'Konum Isparta dışında — listeden seçebilirsin.';
+          }
         },
         err => {
           $('btnGps').textContent = '📍 Konumumu Al';
-          $('fromBadge').textContent = 'Konum alınamadı (' + err.message + ') — yukarıdan seçebilirsin.';
+          if (!silent) $('fromBadge').textContent = 'Konum alınamadı (' + err.message + ') — yukarıdan seçebilirsin.';
         },
         { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
       );
     };
+    $('btnGps').onclick = () => requestGps(false);
+    if (navigator.permissions && navigator.permissions.query) {
+      navigator.permissions.query({ name: 'geolocation' }).then(st => {
+        if (st.state === 'granted') requestGps(true);
+      }).catch(() => {});
+    }
 
     $('btnSwap').onclick = () => {
       const tmp = origin; origin = dest; dest = tmp;
