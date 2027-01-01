@@ -1,0 +1,997 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+<meta name="theme-color" content="#070b14" />
+<title>Isparta — Nasıl Gitmeliyim?</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: #0f172a;
+    --panel2: #162036;
+    --border: #20304f;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --cyan: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    min-height: 100%;
+  }
+  .app {
+    max-width: 520px; margin: 0 auto; padding: 10px 12px 34px;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 2px 10px;
+  }
+  .title { font-size: 16px; font-weight: 800; letter-spacing: -.2px; display: flex; align-items: center; gap: 7px; }
+  .pill-status {
+    font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+    background: #1e293b; color: #94a3b8; white-space: nowrap;
+  }
+  .pill-status.ok { background: rgba(34,197,94,.16); color: #86efac; }
+  .pill-status.stale { background: rgba(245,158,11,.18); color: #fcd34d; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 12px; margin-bottom: 10px;
+  }
+  .field-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;
+  }
+  .field-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .btn {
+    border: 1px solid var(--border); background: var(--panel2); color: var(--text);
+    border-radius: 10px; padding: 8px 10px; font-size: 12.5px; font-weight: 650;
+    cursor: pointer; white-space: nowrap;
+  }
+  .btn:active { transform: scale(.98); }
+  .btn.gps { background: #0c4a6e; border-color: var(--cyan); color: #e0f2fe; }
+  .btn.swap { padding: 8px 9px; color: var(--cyan); }
+  .btn.primary {
+    width: 100%; background: linear-gradient(135deg, #0284c7, #2563eb);
+    border-color: var(--cyan); color: #fff; font-size: 14px; padding: 11px;
+    margin-top: 8px;
+  }
+  input[type="text"], input[type="number"] {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 10px; font-size: 13.5px; outline: none;
+  }
+  input[type="text"]:focus, input[type="number"]:focus { border-color: var(--cyan); }
+  .coord-badge { font-size: 11px; color: var(--cyan); margin-top: 4px; min-height: 15px; }
+
+  .chips {
+    display: flex; gap: 5px; overflow-x: auto; padding: 6px 0 2px;
+    scrollbar-width: none;
+  }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip {
+    flex-shrink: 0; font-size: 11.5px; font-weight: 600;
+    padding: 5px 9px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--border); color: #cbd5e1;
+    cursor: pointer;
+  }
+  .chip.active { background: #0369a1; border-color: var(--cyan); color: #fff; }
+  .chip.evening.active { background: #4c1d95; border-color: var(--violet); color: #ede9fe; }
+
+  .ctrl-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
+  .offset-input { width: 64px !important; padding: 5px 7px !important; font-size: 12px !important; text-align: center; }
+  .mini-label { font-size: 11px; color: var(--muted); }
+
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+  }
+  .toggle-btn {
+    padding: 5px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+    border: 1px solid var(--border); background: var(--panel2); color: var(--muted); cursor: pointer;
+  }
+  .toggle-btn.on { background: rgba(167,139,250,.2); border-color: var(--violet); color: #ddd6fe; }
+
+  #mapWrap {
+    border-radius: 14px; overflow: hidden; border: 1px solid var(--border);
+    height: 245px; margin-bottom: 10px; position: relative;
+  }
+  #map { width: 100%; height: 100%; background: #070b14; }
+  .leaflet-tile-pane {
+    filter: invert(100%) hue-rotate(180deg) brightness(86%) contrast(92%) saturate(75%);
+  }
+  .map-hint {
+    position: absolute; bottom: 6px; left: 8px; z-index: 500;
+    background: rgba(7,11,20,.82); border: 1px solid var(--border);
+    color: #cbd5e1; font-size: 10.5px; padding: 3px 7px; border-radius: 6px;
+    pointer-events: none;
+  }
+
+  .banner {
+    display: none; font-size: 12px; padding: 8px 10px; border-radius: 10px;
+    background: rgba(245,158,11,.14); border: 1px solid rgba(245,158,11,.45);
+    color: #fde68a; margin-bottom: 10px; line-height: 1.4;
+  }
+
+  .sec-title {
+    font-size: 12px; font-weight: 800; color: #cbd5e1; text-transform: uppercase;
+    letter-spacing: .5px; margin: 12px 2px 6px; display: flex; justify-content: space-between; align-items: center;
+  }
+
+  .opt-card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 11px 12px; margin-bottom: 8px; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .opt-card.selected { border-color: var(--cyan); background: #10203a; }
+  .opt-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .opt-badge {
+    font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px;
+    background: #1e293b; color: #e2e8f0;
+  }
+  .opt-badge.bus { background: rgba(56,189,248,.18); color: #7dd3fc; }
+  .opt-badge.walk { background: rgba(34,197,94,.18); color: #86efac; }
+  .opt-badge.xfer { background: rgba(167,139,250,.22); color: #ddd6fe; }
+  .opt-eta { font-size: 17px; font-weight: 850; color: #f8fafc; }
+  .opt-main { font-size: 13px; color: #e2e8f0; margin-top: 6px; line-height: 1.42; }
+  .opt-sub { font-size: 11.5px; color: var(--muted); margin-top: 5px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .tag-ok { color: #86efac; font-weight: 700; }
+  .tag-warn { color: #fde68a; font-weight: 700; }
+  .tag-risk { color: #fda4af; font-weight: 700; }
+  .tag-save { color: #4ade80; font-weight: 700; }
+
+  .stop-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 8px 0; border-bottom: 1px solid rgba(32,48,79,.7);
+  }
+  .stop-item:last-child { border-bottom: 0; }
+  .stop-name { font-size: 12.8px; font-weight: 700; color: #e2e8f0; }
+  .stop-meta { font-size: 11.2px; color: var(--muted); margin-top: 2px; }
+  .stop-next { text-align: right; flex-shrink: 0; }
+  .stop-time { font-size: 13px; font-weight: 800; color: var(--cyan); }
+  .stop-last { font-size: 10px; font-weight: 800; color: #fda4af; background: rgba(244,63,94,.16); padding: 1px 6px; border-radius: 999px; display: inline-block; margin-top: 2px; }
+
+  .suggest {
+    background: #0b1220; border: 1px solid var(--border); border-radius: 10px;
+    margin-top: 4px; max-height: 165px; overflow-y: auto; display: none;
+  }
+  .suggest div {
+    padding: 7px 10px; font-size: 12.5px; border-bottom: 1px solid #162036; cursor: pointer;
+  }
+  .suggest div:last-child { border-bottom: 0; }
+  .suggest div:hover { background: #162036; }
+
+  footer {
+    text-align: center; font-size: 11px; color: var(--muted); margin-top: 14px; line-height: 1.5;
+  }
+  footer a { color: var(--cyan); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="title">🚌 Nasıl Gitmeliyim?</div>
+    <div class="pill-status" id="statusPill">Yükleniyor...</div>
+  </header>
+
+  <div class="banner" id="staleBanner"></div>
+
+  <div class="card">
+    <div class="field-head">
+      <span class="field-label">Nereden</span>
+      <div class="row">
+        <button class="btn gps" id="btnGps">📍 Konumumu Al</button>
+        <button class="btn swap" id="btnSwap" title="Yer değiştir">⇅</button>
+      </div>
+    </div>
+    <div class="row">
+      <input type="text" id="fromInput" placeholder="Durak veya yer ara..." autocomplete="off" />
+    </div>
+    <div class="suggest" id="fromSuggest"></div>
+    <div class="chips" id="fromChips"></div>
+    <div class="coord-badge" id="fromBadge"></div>
+
+    <div class="field-head" style="margin-top:10px;">
+      <span class="field-label">Nereye</span>
+      <span class="mini-label" id="pinHint">Haritaya dokunarak da seçebilirsin</span>
+    </div>
+    <input type="text" id="toInput" placeholder="Hedef durak veya kampüs..." autocomplete="off" />
+    <div class="suggest" id="toSuggest"></div>
+    <div class="chips" id="toChips"></div>
+    <div class="coord-badge" id="toBadge"></div>
+
+    <div class="ctrl-grid">
+      <span class="mini-label">Çıkış:</span>
+      <button class="chip active" data-off="0">Şimdi</button>
+      <button class="chip" data-off="5">+5 dk</button>
+      <button class="chip" data-off="10">+10 dk</button>
+      <button class="chip" data-off="15">+15 dk</button>
+      <button class="chip" data-off="20">+20 dk</button>
+      <input type="number" id="customOff" class="offset-input" min="0" max="120" value="0" aria-label="Dakika sonra çık" />
+      <span class="mini-label">dk</span>
+    </div>
+
+    <div class="ctrl-grid">
+      <span class="mini-label">Yürüyüş:</span>
+      <button class="chip" data-walk="4.2">Yavaş 4.2</button>
+      <button class="chip active" data-walk="5.0">Kalibre 5.0</button>
+      <button class="chip" data-walk="6.2">Hızlı 6.2</button>
+      <span class="mini-label">km/s</span>
+    </div>
+
+    <div class="toggle-row">
+      <div>
+        <div style="font-size:12.5px;font-weight:700;">🌙 Akşam Durakları Modu</div>
+        <div class="mini-label">Sadece hâlâ sefer/araç olan durakları öne çıkar</div>
+      </div>
+      <button class="toggle-btn" id="btnEvening">Kapalı</button>
+    </div>
+
+    <button class="btn primary" id="btnPlan">En Mantıklı Rotayı Hesapla</button>
+  </div>
+
+  <div id="mapWrap">
+    <div id="map"></div>
+    <div class="map-hint" id="mapHint">Haritaya dokun → Nereden / Nereye pini</div>
+  </div>
+
+  <div class="sec-title">
+    <span>Önerilen Seçenekler</span>
+    <span id="leaveClockLabel" style="color:var(--cyan);font-weight:700;"></span>
+  </div>
+  <div id="resultsBox"></div>
+
+  <div class="sec-title">
+    <span id="eveningTitle">Yakındaki Aktif Akşam Durakları</span>
+    <span id="eveningCount" style="color:var(--violet);"></span>
+  </div>
+  <div class="card" id="eveningBox"></div>
+
+  <footer>
+    Reklamsız · Takipsiz · Sıfır Kişisel Veri · <a href="index.html">Canlı Harita</a> · <a href="radar.html">Rain Map</a><br />
+    <span id="modelMeta"></span>
+  </footer>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(() => {
+  const PLACES = [
+    { name: 'Çarşı', la: 37.7640, ln: 30.5555 },
+    { name: 'SDÜ Doğu', la: 37.8295, ln: 30.5365 },
+    { name: 'SDÜ Batı', la: 37.8260, ln: 30.5280 },
+    { name: 'ISUBÜ 100. Yıl', la: 37.7590, ln: 30.5485 },
+    { name: 'Şehir Hastanesi', la: 37.7758, ln: 30.5612 },
+    { name: 'Otogar', la: 37.8080, ln: 30.5360 },
+    { name: 'Iyaş', la: 37.7831, ln: 30.5466 },
+    { name: 'Iyaş Meydan', la: 37.7651, ln: 30.5513 },
+    { name: 'KYK Kız', la: 37.8400, ln: 30.5380 },
+    { name: 'KYK Erkek', la: 37.8020, ln: 30.5330 },
+    { name: 'Akkent', la: 37.8105, ln: 30.5685 },
+    { name: 'Halıkent', la: 37.7440, ln: 30.5670 }
+  ];
+
+  const LAT0 = 37.7648, LNG0 = 30.5566;
+  const M_PER_LAT = 111320;
+  const M_PER_LNG = 111320 * Math.cos(LAT0 * Math.PI / 180);
+  const WALK_CIRCUITY = 1.22;
+  const MAX_WALK_MIN = 15.0;
+  const SHORT_RIDE_PENALTY = 3.5; // Discourage boarding for ~28 TL when walking is nearly as fast
+
+  let MODEL = null;
+  let LIVE = null;
+  let liveAgeMin = 9999;
+  let origin = { name: 'Çarşı', la: 37.7640, ln: 30.5555 };
+  let dest = { name: 'ISUBÜ 100. Yıl', la: 37.7590, ln: 30.5485 };
+  let leaveOffsetMin = 0;
+  let walkKmh = 5.0;
+  let eveningMode = false;
+  let nextPinMode = 'from';
+  let map = null;
+  let routeLayer = null;
+  let pinLayer = null;
+  let lastOptions = [];
+  let selectedIdx = 0;
+
+  const $ = id => document.getElementById(id);
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function distM(la1, ln1, la2, ln2) {
+    return Math.hypot((la2 - la1) * M_PER_LAT, (ln2 - ln1) * M_PER_LNG);
+  }
+
+  function walkMin(meters) {
+    return ((meters * WALK_CIRCUITY) / (walkKmh * 1000 / 60));
+  }
+
+  function getTrNowDate() {
+    const now = new Date();
+    const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+    return new Date(utcMs + 3 * 3600000);
+  }
+
+  function fmtHM(totalMin) {
+    const m = ((Math.round(totalMin) % 1440) + 1440) % 1440;
+    return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+  }
+
+  function parseHM(hm) {
+    if (!hm || hm.length < 5) return null;
+    const parts = hm.split(':');
+    const h = parseInt(parts[0], 10), m = parseInt(parts[1], 10);
+    if (isNaN(h) || isNaN(m)) return null;
+    return h * 60 + m;
+  }
+
+  function parseTrTimestampMs(s) {
+    if (!s) return null;
+    const m = String(s).trim().match(/^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2}):(\d{2})$/);
+    if (!m) return null;
+    return Date.UTC(+m[3], +m[2] - 1, +m[1], +m[4] - 3, +m[5], +m[6]);
+  }
+
+  function getDayGroup(trDate) {
+    const iso = trDate.getFullYear() + '-' + String(trDate.getMonth() + 1).padStart(2, '0') + '-' + String(trDate.getDate()).padStart(2, '0');
+    if (MODEL && MODEL.holiday_dates && MODEL.holiday_dates.includes(iso)) return '3';
+    const d = trDate.getDay(); // 0=Sun, 6=Sat
+    if (d === 0) return '3';
+    if (d === 6) return '2';
+    return '1';
+  }
+
+  function getScheduleList(route, dayGroup) {
+    const sc = route.schedules || {};
+    return sc[dayGroup] || sc['1'] || sc['2'] || sc['3'] || [];
+  }
+
+  function rushMult(hourFloat, dayGroup) {
+    if (!MODEL) return 1.0;
+    if (dayGroup !== '1') return MODEL.holiday_mult || 0.96;
+    if (hourFloat >= 16.0 && hourFloat <= 19.0) return MODEL.rush_pm_mult || 1.08;
+    if (hourFloat >= 7.5 && hourFloat <= 9.5) return MODEL.rush_am_mult || 1.05;
+    return 1.0;
+  }
+
+  function sumLinkTime(route, iFrom, iTo, hourFloat, dayGroup) {
+    if (iTo <= iFrom) return { sec: 0, stdSec: 0 };
+    const mult = rushMult(hourFloat, dayGroup);
+    let sec = 0, varSum = 0;
+    const lsb = route.link_sec_base || [];
+    const lstd = route.link_std || [];
+    for (let i = iFrom; i < iTo; i++) {
+      const s = (lsb[i] || 45) * mult;
+      const sg = lstd[i] || 0.25;
+      sec += s;
+      varSum += (s * sg) * (s * sg);
+    }
+    return { sec, stdSec: Math.sqrt(varSum) };
+  }
+
+  function projectToStopIdx(route, la, ln) {
+    const coords = route.stop_coords || [];
+    let bestI = 0, bestD = 1e12;
+    for (let i = 0; i < coords.length; i++) {
+      const d = distM(la, ln, coords[i][0], coords[i][1]);
+      if (d < bestD) { bestD = d; bestI = i; }
+    }
+    return { idx: bestI, distM: bestD };
+  }
+
+  function getActiveLiveBusesForRoute(rcode, trNowMs) {
+    if (!LIVE || !LIVE.routes || !LIVE.routes[rcode]) return [];
+    const arr = LIVE.routes[rcode].buses || [];
+    const out = [];
+    for (const b of arr) {
+      if (!b || !b.lat || !b.lng) continue;
+      if (b.status === 'HAT_DISI_PARK' || b.status === 'MOLA_BEKLIYOR') continue;
+      const bMs = parseTrTimestampMs(b.last_ts);
+      const ageSec = bMs ? Math.max(0, (trNowMs - bMs) / 1000) : 9999;
+      if (ageSec > 900) continue; // Ignore buses older than 15 min
+      out.push({ la: b.lat, ln: b.lng, ageSec, status: b.status || '' });
+    }
+    return out;
+  }
+
+  function initMap() {
+    map = L.map('map', { zoomControl: false, attributionControl: false }).setView([37.772, 30.550], 13);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+    routeLayer = L.layerGroup().addTo(map);
+    pinLayer = L.layerGroup().addTo(map);
+    map.on('click', (e) => {
+      const la = +e.latlng.lat.toFixed(5);
+      const ln = +e.latlng.lng.toFixed(5);
+      if (nextPinMode === 'from') {
+        origin = { name: `Harita (${la.toFixed(3)}, ${ln.toFixed(3)})`, la, ln };
+        $('fromInput').value = origin.name;
+        nextPinMode = 'to';
+        $('mapHint').textContent = 'Şimdi haritaya dokun → Nereye';
+      } else {
+        dest = { name: `Harita (${la.toFixed(3)}, ${ln.toFixed(3)})`, la, ln };
+        $('toInput').value = dest.name;
+        nextPinMode = 'from';
+        $('mapHint').textContent = 'Haritaya dokun → Nereden';
+      }
+      syncBadges();
+      computeAndRender();
+    });
+  }
+
+  function syncBadges() {
+    $('fromBadge').textContent = `${origin.name} (${origin.la.toFixed(4)}, ${origin.ln.toFixed(4)})`;
+    $('toBadge').textContent = `${dest.name} (${dest.la.toFixed(4)}, ${dest.ln.toFixed(4)})`;
+    document.querySelectorAll('#fromChips .chip').forEach(c => c.classList.toggle('active', c.dataset.name === origin.name));
+    document.querySelectorAll('#toChips .chip').forEach(c => c.classList.toggle('active', c.dataset.name === dest.name));
+  }
+
+  function renderChips() {
+    const f = $('fromChips'), t = $('toChips');
+    f.innerHTML = ''; t.innerHTML = '';
+    for (const p of PLACES) {
+      const c1 = document.createElement('button');
+      c1.className = 'chip'; c1.textContent = p.name; c1.dataset.name = p.name;
+      c1.onclick = () => { origin = { ...p }; $('fromInput').value = p.name; syncBadges(); computeAndRender(); };
+      f.appendChild(c1);
+
+      const c2 = document.createElement('button');
+      c2.className = 'chip'; c2.textContent = p.name; c2.dataset.name = p.name;
+      c2.onclick = () => { dest = { ...p }; $('toInput').value = p.name; syncBadges(); computeAndRender(); };
+      t.appendChild(c2);
+    }
+    syncBadges();
+  }
+
+  function bindSearch(inputId, boxId, isFrom) {
+    const inp = $(inputId), box = $(boxId);
+    inp.addEventListener('input', () => {
+      const q = inp.value.trim().toLocaleUpperCase('tr-TR');
+      if (!q || !MODEL) { box.style.display = 'none'; return; }
+      const matches = [];
+      for (const p of PLACES) {
+        if (p.name.toLocaleUpperCase('tr-TR').includes(q)) matches.push({ name: p.name, la: p.la, ln: p.ln, tag: 'Yer' });
+      }
+      for (const s of MODEL.stops) {
+        if (s.n.toLocaleUpperCase('tr-TR').includes(q)) matches.push({ name: s.n, la: s.la, ln: s.ln, tag: s.r.slice(0, 4).join(',') });
+        if (matches.length >= 12) break;
+      }
+      if (!matches.length) { box.style.display = 'none'; return; }
+      box.innerHTML = matches.map((m, i) => `<div data-i="${i}"><strong>${escapeHtml(m.name)}</strong> <span style="color:var(--muted);font-size:11px;">${escapeHtml(m.tag)}</span></div>`).join('');
+      box.style.display = 'block';
+      box.querySelectorAll('div').forEach(el => {
+        el.onclick = () => {
+          const sel = matches[+el.dataset.i];
+          if (isFrom) origin = { name: sel.name, la: sel.la, ln: sel.ln };
+          else dest = { name: sel.name, la: sel.la, ln: sel.ln };
+          inp.value = sel.name;
+          box.style.display = 'none';
+          syncBadges();
+          computeAndRender();
+        };
+      });
+    });
+    document.addEventListener('click', (e) => {
+      if (!box.contains(e.target) && e.target !== inp) box.style.display = 'none';
+    });
+  }
+
+  function buildStopArrivalsForRoute(rcode, route, stopIdx, leaveMinOfDay, nowMinOfDay, dayGroup, trNowMs) {
+    const hourF = (leaveMinOfDay % 1440) / 60;
+    const arrivals = [];
+
+    // 1. Live approaching buses (projected & lag-compensated by ageSec)
+    if (liveAgeMin <= 15) {
+      const buses = getActiveLiveBusesForRoute(rcode, trNowMs);
+      for (const b of buses) {
+        const proj = projectToStopIdx(route, b.la, b.ln);
+        if (proj.distM > 200 || proj.idx > stopIdx) continue;
+        const { sec, stdSec } = sumLinkTime(route, proj.idx, stopIdx, hourF, dayGroup);
+        const etaSec = Math.max(0, sec - b.ageSec);
+        const arrMin = nowMinOfDay + etaSec / 60;
+        arrivals.push({
+          arrMin,
+          source: 'live',
+          stdMin: stdSec / 60,
+          busLat: b.la,
+          busLng: b.ln,
+          isLast: false
+        });
+      }
+    }
+
+    // 2. Schedule departures projected from terminal (index 0 -> stopIdx)
+    const sched = getScheduleList(route, dayGroup);
+    const termToBoard = sumLinkTime(route, 0, stopIdx, hourF, dayGroup);
+    for (let k = 0; k < sched.length; k++) {
+      const depM = parseHM(sched[k]);
+      if (depM === null) continue;
+      const arrM = depM + termToBoard.sec / 60;
+      if (arrM >= nowMinOfDay - 1 && arrM <= nowMinOfDay + 180) {
+        arrivals.push({
+          arrMin: arrM,
+          source: 'sched',
+          stdMin: Math.max(1.5, termToBoard.stdSec / 60),
+          busLat: null,
+          busLng: null,
+          isLast: (k === sched.length - 1),
+          depM
+        });
+      }
+    }
+
+    arrivals.sort((a, b) => a.arrMin - b.arrMin);
+    return arrivals;
+  }
+
+  function computeAndRender() {
+    if (!MODEL) return;
+    const trNow = getTrNowDate();
+    const trNowMs = Date.now();
+    const nowMin = trNow.getHours() * 60 + trNow.getMinutes() + trNow.getSeconds() / 60;
+    const leaveMin = nowMin + leaveOffsetMin;
+    const dayGroup = getDayGroup(trNow);
+    const hourF = (leaveMin % 1440) / 60;
+
+    $('leaveClockLabel').textContent = `Çıkış ${fmtHM(leaveMin)} (${leaveOffsetMin ? '+' + leaveOffsetMin + ' dk' : 'Şimdi'})`;
+
+    const options = [];
+
+    // Option A: Direct Walk
+    const dCrow = distM(origin.la, origin.ln, dest.la, dest.ln);
+    const wMin = walkMin(dCrow);
+    const walkCost = wMin * (wMin > 25 ? 1.55 : 1.32);
+    options.push({
+      kind: 'walk',
+      title: 'Direkt Yürü',
+      totalMin: wMin,
+      totalStd: wMin * 0.08,
+      cost: walkCost,
+      arrClock: leaveMin + wMin,
+      walkDistM: Math.round(dCrow * WALK_CIRCUITY),
+      legs: [{ type: 'walk', coords: [[origin.la, origin.ln], [dest.la, dest.ln]] }]
+    });
+
+    // Find best Direct Bus option per route
+    const routeCodes = Object.keys(MODEL.routes);
+    for (const rcode of routeCodes) {
+      const route = MODEL.routes[rcode];
+      if (eveningMode && !route.evening_active_after_17 && getActiveLiveBusesForRoute(rcode, trNowMs).length === 0) {
+        continue;
+      }
+      const coords = route.stop_coords || [];
+      if (coords.length < 2) continue;
+
+      const boardCands = [];
+      const alightCands = [];
+      for (let i = 0; i < coords.length; i++) {
+        const dO = distM(origin.la, origin.ln, coords[i][0], coords[i][1]);
+        if (walkMin(dO) <= MAX_WALK_MIN) boardCands.push({ i, d: dO, wm: walkMin(dO) });
+        const dD = distM(dest.la, dest.ln, coords[i][0], coords[i][1]);
+        if (walkMin(dD) <= MAX_WALK_MIN) alightCands.push({ i, d: dD, wm: walkMin(dD) });
+      }
+      if (!boardCands.length || !alightCands.length) continue;
+
+      let bestPair = null;
+      for (const b of boardCands) {
+        for (const a of alightCands) {
+          if (a.i <= b.i) continue;
+          const ride = sumLinkTime(route, b.i, a.i, hourF, dayGroup);
+          const scoreApprox = b.wm * 1.4 + ride.sec / 60 + a.wm * 1.4;
+          if (!bestPair || scoreApprox < bestPair.scoreApprox) {
+            bestPair = { b, a, ride, scoreApprox };
+          }
+        }
+      }
+      if (!bestPair) continue;
+
+      const { b, a, ride } = bestPair;
+      const arrivals = buildStopArrivalsForRoute(rcode, route, b.i, leaveMin, nowMin, dayGroup, trNowMs);
+      const arriveStopMin = leaveMin + b.wm;
+      const catchable = arrivals.filter(x => x.arrMin >= arriveStopMin - 0.5);
+      if (!catchable.length) continue;
+
+      const chosen = catchable[0];
+      const nextAfter = catchable.find(x => x.arrMin >= chosen.arrMin + 2.5);
+      const waitMin = Math.max(0, chosen.arrMin - arriveStopMin);
+      const rideMin = ride.sec / 60;
+      const totalMin = b.wm + waitMin + rideMin + a.wm;
+      const totalStd = Math.hypot(chosen.stdMin, ride.stdSec / 60);
+      const slackMin = chosen.arrMin - arriveStopMin;
+      const latestLeaveIn = Math.floor(chosen.arrMin - b.wm - nowMin);
+      const missPenalty = slackMin < 1.2 ? 4.5 : (slackMin < 2.5 ? 1.5 : 0);
+      const cost = rideMin + 1.75 * waitMin + 1.4 * (b.wm + a.wm) + missPenalty + SHORT_RIDE_PENALTY;
+
+      options.push({
+        kind: 'bus',
+        routeNo: rcode,
+        routeName: route.name,
+        boardStop: route.stop_names[b.i],
+        alightStop: route.stop_names[a.i],
+        walkInMin: b.wm,
+        walkOutMin: a.wm,
+        waitMin,
+        rideMin,
+        totalMin,
+        totalStd,
+        cost,
+        slackMin,
+        latestLeaveIn,
+        latestLeaveClock: fmtHM(chosen.arrMin - b.wm),
+        arrClock: leaveMin + totalMin,
+        busClock: fmtHM(chosen.arrMin),
+        nextGapMin: nextAfter ? Math.round(nextAfter.arrMin - chosen.arrMin) : null,
+        isLast: chosen.isLast,
+        source: chosen.source,
+        stopsCount: a.i - b.i,
+        busPos: (chosen.busLat && chosen.busLng) ? [chosen.busLat, chosen.busLng] : null,
+        legs: [
+          { type: 'walk', coords: [[origin.la, origin.ln], coords[b.i]] },
+          { type: 'bus', coords: coords.slice(b.i, a.i + 1) },
+          { type: 'walk', coords: [coords[a.i], [dest.la, dest.ln]] }
+        ]
+      });
+    }
+
+    // Simple 1-Transfer check (only keep top 1-2 if helpful)
+    const directBest = options.filter(o => o.kind === 'bus').sort((a, b) => a.cost - b.cost)[0];
+    if (!directBest || directBest.totalMin > 28) {
+      const originRoutes = [];
+      const destRoutes = [];
+      for (const rcode of routeCodes) {
+        const route = MODEL.routes[rcode];
+        if (eveningMode && !route.evening_active_after_17) continue;
+        const pO = projectToStopIdx(route, origin.la, origin.ln);
+        const pD = projectToStopIdx(route, dest.la, dest.ln);
+        if (walkMin(pO.distM) <= 10) originRoutes.push({ rcode, route, iO: pO.idx, wO: walkMin(pO.distM) });
+        if (walkMin(pD.distM) <= 10) destRoutes.push({ rcode, route, iD: pD.idx, wD: walkMin(pD.distM) });
+      }
+      let bestXfer = null;
+      for (const oR of originRoutes.slice(0, 8)) {
+        const oIds = new Map();
+        for (let i = oR.iO + 1; i < oR.route.stop_ids.length; i++) oIds.set(oR.route.stop_ids[i], i);
+        for (const dR of destRoutes.slice(0, 8)) {
+          if (oR.rcode === dR.rcode) continue;
+          for (let j = 0; j < dR.iD; j++) {
+            const cid = dR.route.stop_ids[j];
+            if (!oIds.has(cid)) continue;
+            const iX = oIds.get(cid);
+            const r1 = sumLinkTime(oR.route, oR.iO, iX, hourF, dayGroup);
+            const r2 = sumLinkTime(dR.route, j, dR.iD, hourF, dayGroup);
+            const totEst = oR.wO + r1.sec / 60 + 8 + r2.sec / 60 + dR.wD;
+            if (!bestXfer || totEst < bestXfer.totEst) {
+              bestXfer = { oR, iX, dR, j, r1, r2, totEst };
+            }
+          }
+        }
+      }
+      if (bestXfer && (!directBest || bestXfer.totEst + 4 < directBest.totalMin)) {
+        const { oR, iX, dR, j, r1, r2, totEst } = bestXfer;
+        const arr1 = buildStopArrivalsForRoute(oR.rcode, oR.route, oR.iO, leaveMin, nowMin, dayGroup, trNowMs);
+        const c1 = arr1.find(x => x.arrMin >= leaveMin + oR.wO - 0.5);
+        if (c1) {
+          const wait1 = Math.max(0, c1.arrMin - (leaveMin + oR.wO));
+          const xferClock = c1.arrMin + r1.sec / 60;
+          const arr2 = buildStopArrivalsForRoute(dR.rcode, dR.route, j, xferClock, nowMin, dayGroup, trNowMs);
+          const c2 = arr2.find(x => x.arrMin >= xferClock + 1.0);
+          if (c2) {
+            const wait2 = Math.max(0, c2.arrMin - xferClock);
+            const totalMin = oR.wO + wait1 + r1.sec / 60 + wait2 + r2.sec / 60 + dR.wD;
+            options.push({
+              kind: 'xfer',
+              routeNo: `${oR.rcode} → ${dR.rcode}`,
+              xferStop: oR.route.stop_names[iX],
+              boardStop: oR.route.stop_names[oR.iO],
+              alightStop: dR.route.stop_names[dR.iD],
+              totalMin,
+              totalStd: Math.hypot(r1.stdSec / 60, r2.stdSec / 60) + 1.5,
+              cost: totalMin + 7.5 + wait1 * 0.7 + wait2 * 0.7,
+              walkInMin: oR.wO,
+              walkOutMin: dR.wD,
+              waitMin: wait1 + wait2,
+              latestLeaveIn: Math.floor(c1.arrMin - oR.wO - nowMin),
+              latestLeaveClock: fmtHM(c1.arrMin - oR.wO),
+              arrClock: leaveMin + totalMin,
+              legs: [
+                { type: 'walk', coords: [[origin.la, origin.ln], oR.route.stop_coords[oR.iO]] },
+                { type: 'bus', coords: oR.route.stop_coords.slice(oR.iO, iX + 1) },
+                { type: 'bus2', coords: dR.route.stop_coords.slice(j, dR.iD + 1) },
+                { type: 'walk', coords: [dR.route.stop_coords[dR.iD], [dest.la, dest.ln]] }
+              ]
+            });
+          }
+        }
+      }
+    }
+
+    // Rank & pick top 5 (keep best walk + best bus/xfer)
+    options.sort((a, b) => a.cost - b.cost);
+    const top = [];
+    const seenRoutes = new Set();
+    for (const o of options) {
+      if (o.kind === 'bus') {
+        if (seenRoutes.has(o.routeNo)) continue;
+        seenRoutes.add(o.routeNo);
+      }
+      top.push(o);
+      if (top.length >= 5) break;
+    }
+    lastOptions = top;
+    selectedIdx = 0;
+
+    renderOptions(top, wMin);
+    renderEveningStops(nowMin, leaveMin, dayGroup, trNowMs);
+    if (top.length) drawOptionOnMap(top[0]);
+  }
+
+  function renderOptions(list, walkBaselineMin) {
+    const box = $('resultsBox');
+    if (!list.length) {
+      box.innerHTML = `<div class="card" style="font-size:13px;color:var(--muted);">Bu saat için uygun aktif sefer bulunamadı. Yürüyüşü veya çıkış saatini kontrol et.</div>`;
+      return;
+    }
+    const bestBus = list.find(x => x.kind === 'bus');
+    box.innerHTML = list.map((o, idx) => {
+      const lo = Math.max(1, Math.round(o.totalMin - o.totalStd));
+      const hi = Math.max(lo, Math.round(o.totalMin + o.totalStd));
+      const sel = idx === selectedIdx ? 'selected' : '';
+      if (o.kind === 'walk') {
+        const saveNote = (bestBus && walkBaselineMin <= bestBus.totalMin + 4)
+          ? `<span class="tag-save">💡 Boşuna 28 TL verme!</span>` : '';
+        return `<div class="opt-card ${sel}" data-idx="${idx}">
+          <div class="opt-top">
+            <span class="opt-badge walk">🚶 Direkt Yürü</span>
+            <span class="opt-eta">${Math.round(o.totalMin)} dk</span>
+          </div>
+          <div class="opt-main">${o.walkDistM} m · ${walkKmh.toFixed(1)} km/s hızla varış <strong>${fmtHM(o.arrClock)}</strong></div>
+          <div class="opt-sub">${saveNote}<span>Ücretsiz · Trafiksiz</span></div>
+        </div>`;
+      }
+      if (o.kind === 'xfer') {
+        return `<div class="opt-card ${sel}" data-idx="${idx}">
+          <div class="opt-top">
+            <span class="opt-badge xfer">🔄 ${escapeHtml(o.routeNo)} Aktarma</span>
+            <span class="opt-eta">${lo}–${hi} dk</span>
+          </div>
+          <div class="opt-main"><strong>${escapeHtml(o.boardStop)}</strong> (${Math.round(o.walkInMin)} dk yürü) → <strong>${escapeHtml(o.xferStop)}</strong> aktarma → <strong>${escapeHtml(o.alightStop)}</strong></div>
+          <div class="opt-sub"><span>En geç çıkış: <strong>${o.latestLeaveClock}</strong></span><span>Varış: ~${fmtHM(o.arrClock)}</span></div>
+        </div>`;
+      }
+      let catchTag = '';
+      if (o.latestLeaveIn < 0) catchTag = `<span class="tag-risk">🔴 Acele Et</span>`;
+      else if (o.slackMin < 2.0) catchTag = `<span class="tag-risk">🔴 Riskli</span>`;
+      else if (o.slackMin < 4.5) catchTag = `<span class="tag-warn">🟡 Hızlı Yürü</span>`;
+      else catchTag = `<span class="tag-ok">🟢 Rahat</span>`;
+
+      const srcLabel = o.source === 'live' ? '📡 Canlı GPS' : '🕒 Tarife + Öğrenilmiş Hız';
+      const lastLabel = o.isLast ? `<span class="tag-risk">⚠️ Son sefer!</span>` : (o.nextGapMin ? `Sonraki +${o.nextGapMin} dk` : '');
+      const leaveStr = o.latestLeaveIn <= 0 ? `<strong>HEMEN ÇIK</strong>` : `<strong>${o.latestLeaveIn} dk</strong> içinde çık (${o.latestLeaveClock})`;
+
+      return `<div class="opt-card ${sel}" data-idx="${idx}">
+        <div class="opt-top">
+          <span class="opt-badge bus">🚌 ${escapeHtml(o.routeNo)} · ${escapeHtml(o.routeName).slice(0, 20)}</span>
+          <span class="opt-eta">${lo}–${hi} dk</span>
+        </div>
+        <div class="opt-main">
+          <strong>${escapeHtml(o.boardStop)}</strong> (${Math.round(o.walkInMin)} dk yürü) → ${o.stopsCount} durak → <strong>${escapeHtml(o.alightStop)}</strong><br/>
+          En geç: ${leaveStr} · Araç geliş: <strong>${o.busClock}</strong>
+        </div>
+        <div class="opt-sub">
+          ${catchTag}
+          <span>${srcLabel}</span>
+          <span>${lastLabel}</span>
+          <span>Varış ~${fmtHM(o.arrClock)}</span>
+        </div>
+      </div>`;
+    }).join('');
+
+    box.querySelectorAll('.opt-card').forEach(el => {
+      el.onclick = () => {
+        selectedIdx = +el.dataset.idx;
+        box.querySelectorAll('.opt-card').forEach((c, i) => c.classList.toggle('selected', i === selectedIdx));
+        drawOptionOnMap(lastOptions[selectedIdx]);
+      };
+    });
+  }
+
+  function renderEveningStops(nowMin, leaveMin, dayGroup, trNowMs) {
+    const box = $('eveningBox');
+    const title = $('eveningTitle');
+    title.textContent = eveningMode ? '🌙 Yakındaki Aktif Akşam Durakları' : 'Yakındaki Aktif Duraklar';
+
+    const nearby = MODEL.stops
+      .map(s => ({ s, d: distM(origin.la, origin.ln, s.la, s.ln) }))
+      .filter(x => walkMin(x.d) <= 14)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 14);
+
+    const rows = [];
+    for (const item of nearby) {
+      const s = item.s;
+      let best = null;
+      for (const rc of s.r) {
+        const route = MODEL.routes[rc];
+        if (!route) continue;
+        if (eveningMode && !route.evening_active_after_17 && getActiveLiveBusesForRoute(rc, trNowMs).length === 0) continue;
+        const idx = route.stop_ids.indexOf(s.id);
+        if (idx < 0) continue;
+        const arrs = buildStopArrivalsForRoute(rc, route, idx, leaveMin, nowMin, dayGroup, trNowMs);
+        const next = arrs.find(x => x.arrMin >= nowMin + walkMin(item.d) - 0.5);
+        if (next && (!best || next.arrMin < best.arrMin)) {
+          best = { rc, arrMin: next.arrMin, isLast: next.isLast, source: next.source };
+        }
+      }
+      if (best) {
+        rows.push({ name: s.n, d: item.d, wm: walkMin(item.d), ...best });
+      }
+    }
+
+    rows.sort((a, b) => a.wm - b.wm);
+    $('eveningCount').textContent = `${rows.length} aktif durak`;
+    if (!rows.length) {
+      box.innerHTML = `<div style="font-size:12.5px;color:var(--muted);">Yakında hâlâ seferi kalan durak bulunamadı.</div>`;
+      return;
+    }
+    box.innerHTML = rows.slice(0, 7).map(r => `
+      <div class="stop-item">
+        <div>
+          <div class="stop-name">${escapeHtml(r.name)}</div>
+          <div class="stop-meta">${Math.round(r.d)} m · ${Math.round(r.wm)} dk yürü · Hat <strong>${escapeHtml(r.rc)}</strong> ${r.source === 'live' ? '📡' : '🕒'}</div>
+        </div>
+        <div class="stop-next">
+          <div class="stop-time">${fmtHM(r.arrMin)} (${Math.max(0, Math.round(r.arrMin - nowMin))} dk)</div>
+          ${r.isLast ? '<span class="stop-last">Son sefer!</span>' : ''}
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function drawOptionOnMap(opt) {
+    if (!map || !routeLayer || !pinLayer) return;
+    routeLayer.clearLayers();
+    pinLayer.clearLayers();
+
+    const bounds = [];
+    for (const leg of (opt.legs || [])) {
+      if (!leg.coords || leg.coords.length < 2) continue;
+      leg.coords.forEach(c => bounds.push(c));
+      if (leg.type === 'walk') {
+        L.polyline(leg.coords, { color: '#38bdf8', weight: 3.5, dashArray: '6,7', opacity: 0.9 }).addTo(routeLayer);
+      } else if (leg.type === 'bus') {
+        L.polyline(leg.coords, { color: '#22c55e', weight: 5.5, opacity: 0.95 }).addTo(routeLayer);
+      } else {
+        L.polyline(leg.coords, { color: '#a78bfa', weight: 5.5, opacity: 0.95 }).addTo(routeLayer);
+      }
+    }
+
+    L.circleMarker([origin.la, origin.ln], { radius: 7, color: '#fff', weight: 2, fillColor: '#38bdf8', fillOpacity: 1 }).addTo(pinLayer);
+    L.circleMarker([dest.la, dest.ln], { radius: 7, color: '#fff', weight: 2, fillColor: '#f43f5e', fillOpacity: 1 }).addTo(pinLayer);
+    if (opt.busPos) {
+      L.circleMarker(opt.busPos, { radius: 8, color: '#070b14', weight: 2, fillColor: '#facc15', fillOpacity: 1 }).addTo(pinLayer);
+    }
+
+    if (bounds.length >= 2) {
+      map.fitBounds(bounds, { padding: [26, 26], maxZoom: 16 });
+    }
+  }
+
+  async function init() {
+    initMap();
+    renderChips();
+    bindSearch('fromInput', 'fromSuggest', true);
+    bindSearch('toInput', 'toSuggest', false);
+
+    // Auto-enable evening mode after 17:00 TR
+    const trNow = getTrNowDate();
+    eveningMode = trNow.getHours() >= 17;
+    const syncEv = () => {
+      const b = $('btnEvening');
+      b.classList.toggle('on', eveningMode);
+      b.textContent = eveningMode ? 'Açık' : 'Kapalı';
+    };
+    syncEv();
+    $('btnEvening').onclick = () => { eveningMode = !eveningMode; syncEv(); computeAndRender(); };
+
+    $('btnGps').onclick = () => {
+      if (!navigator.geolocation) {
+        $('fromBadge').textContent = 'Bu tarayıcı konum desteklemiyor.';
+        return;
+      }
+      $('btnGps').textContent = '⏳ Alınıyor...';
+      navigator.geolocation.getCurrentPosition(
+        pos => {
+          origin = { name: 'Konumum', la: +pos.coords.latitude.toFixed(5), ln: +pos.coords.longitude.toFixed(5) };
+          $('fromInput').value = 'Konumum';
+          $('btnGps').textContent = '📍 Konumum Alındı';
+          syncBadges();
+          computeAndRender();
+        },
+        err => {
+          $('btnGps').textContent = '📍 Konumumu Al';
+          $('fromBadge').textContent = 'Konum alınamadı (' + err.message + ') — yukarıdan seçebilirsin.';
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
+      );
+    };
+
+    $('btnSwap').onclick = () => {
+      const tmp = origin; origin = dest; dest = tmp;
+      $('fromInput').value = origin.name;
+      $('toInput').value = dest.name;
+      syncBadges();
+      computeAndRender();
+    };
+
+    document.querySelectorAll('[data-off]').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('[data-off]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        leaveOffsetMin = +btn.dataset.off;
+        $('customOff').value = String(leaveOffsetMin);
+        computeAndRender();
+      };
+    });
+
+    $('customOff').addEventListener('change', () => {
+      const v = Math.max(0, Math.min(120, parseInt($('customOff').value || '0', 10)));
+      leaveOffsetMin = v;
+      document.querySelectorAll('[data-off]').forEach(b => b.classList.toggle('active', +b.dataset.off === v));
+      computeAndRender();
+    });
+
+    document.querySelectorAll('[data-walk]').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('[data-walk]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        walkKmh = parseFloat(btn.dataset.walk);
+        computeAndRender();
+      };
+    });
+
+    $('btnPlan').onclick = computeAndRender;
+
+    try {
+      const [mRes, lRes] = await Promise.all([
+        fetch('data/transit_brain_model.json?t=' + Date.now()),
+        fetch('data/live.json?t=' + Date.now()).catch(() => null)
+      ]);
+      if (!mRes.ok) throw new Error('Model HTTP ' + mRes.status);
+      MODEL = await mRes.json();
+      if (lRes && lRes.ok) {
+        LIVE = await lRes.json();
+        const lMs = parseTrTimestampMs(LIVE.updated_at_tr);
+        if (lMs) liveAgeMin = Math.round(Math.max(0, (Date.now() - lMs) / 60000));
+      }
+
+      const pill = $('statusPill');
+      if (liveAgeMin <= 15) {
+        pill.textContent = `Canlı · ${liveAgeMin} dk`;
+        pill.classList.add('ok');
+      } else {
+        pill.textContent = liveAgeMin < 9000 ? `Gecikmeli · ${liveAgeMin} dk` : 'Tarife Modu';
+        pill.classList.add('stale');
+        const ban = $('staleBanner');
+        ban.style.display = 'block';
+        ban.textContent = `Canlı otobüs verisi ${liveAgeMin < 9000 ? liveAgeMin + ' dk eski' : 'alınamadı'}. Şu an resmi tarife + öğrenilmiş durak-arası hız denklemi kullanılıyor.`;
+      }
+
+      $('modelMeta').textContent = `Model: ${MODEL.training_trips} sefer · ${MODEL.training_links} geçiş · ${MODEL.stops.length} fiziksel durak · 180° dönüş kats. +${MODEL.beta.turn_180_units} · ${MODEL.generated_at_tr}`;
+      computeAndRender();
+    } catch (e) {
+      $('statusPill').textContent = 'Hata';
+      $('resultsBox').innerHTML = `<div class="card" style="color:#fda4af;">Veri yüklenemedi: ${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
